@@ -188,8 +188,10 @@ reg  [11:0] pos;             // bytes stored so far
 reg  [47:0] dst;             // destination address of the frame in the buffer
 
 wire bcast  = (dst == 48'hFFFF_FFFF_FFFF);
+wire mcast  = dst[40];                                     // IEEE 802.3 I/G multicast bit (includes bcast)
 wire me     = (dst == {mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]});
-wire for_me = rx_mode[7] && (rx_mode[0] || bcast || (rx_mode[1] && me));
+wire for_me = rx_mode[7] && (rx_mode[0] || bcast || (rx_mode[2] && mcast) ||
+                             (rx_mode[1] && (me || mcast)));
 
 // the longword at pos: bytes at or past the frame's end read 0 (the CRC)
 wire [11:0] left  = rx_len - pos;
