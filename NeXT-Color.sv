@@ -144,6 +144,10 @@ localparam CONF_STR = {
 
 	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
 	"P5O[5],Self test,On,Off;",
+	"P5-;",
+	"P5SC6,NVRBINRAM,NVRAM;",
+	"P5R[13],Save NVRAM;",
+	"P5R[14],Load NVRAM;",
 
 	"I,",
 	"MT32-pi: SoundFont #0,",
@@ -183,12 +187,10 @@ wire [26:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 
 // SD slots (NeXT_MiSTer NeXT.sv): WIDE=0 because tc_scsi keeps next_scsi's
-// 8-bit sd_buff port; VDNUM 4 = slots 0..3 (slot 2 has no OSD entry, so
-// target 2 always times out, as in the mono core), slot 4 = the floppy
-// (VDNUM 5).  tc_scsi talks to one
-// target at a time: its request goes to slot sd_unit and only that slot's
-// acknowledge comes back.
-wire  [4:0] img_mounted_v, sd_ack_v;
+// 8-bit sd_buff port; slots 0..3 = SCSI (slot 2 unused, slot 3 = CD-ROM),
+// slot 4 = 2.88 MB floppy, slot 5 = reserved for MO in Main_MiSTer,
+// slot 6 = persistent NVRAM (VDNUM 7).
+wire  [6:0] img_mounted_v, sd_ack_v;
 wire        img_readonly;
 wire [63:0] img_size;
 wire  [2:0] sd_unit;
@@ -197,14 +199,18 @@ wire        sd_rd, sd_wr, sd_busy;
 wire [13:0] sd_buff_addr;
 wire  [7:0] sd_buff_dout, sd_buff_din;
 wire        sd_buff_wr;
-wire  [3:0] scsi_onehot = 4'd1 << sd_unit[1:0];
+wire  [3:0] scsi_onehot = (sd_unit < 3'd4) ? (4'd1 << sd_unit[1:0]) : 4'd0;
 wire        sd_ack      = (sd_unit < 3'd4) ? sd_ack_v[sd_unit[1:0]] : 1'b0;
 // the floppy's own request on slot 4 (tc_machine / next_floppy)
 wire [31:0] fsd_lba;
 wire        fsd_rd, fsd_wr;
 wire  [7:0] fsd_buff_din;
+// persistent NVRAM on slot 6 (tc_mccs1850)
+reg         nv_sd_rd = 0, nv_sd_wr = 0;
+wire  [7:0] nv_rdata;
+wire  [7:0] nv_sd_din = (sd_buff_addr[13:6] == 8'd0) ? nv_rdata : 8'h00;
 
-hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(5)) hps_io
+hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(7)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -234,18 +240,18 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(5)) hps_io
 	.img_size(img_size),
 	// sd_lba / sd_blk_cnt / sd_buff_din are unpacked [VDNUM] = [0:VDNUM-1]:
 	// the FIRST pattern element is slot 0 (sd_rd/sd_wr are packed, MSB first)
-	.sd_lba('{sd_lba, sd_lba, sd_lba, sd_lba, fsd_lba}),
-	.sd_rd({fsd_rd, {4{sd_rd}} & scsi_onehot}),
-	.sd_wr({fsd_wr, {4{sd_wr}} & scsi_onehot}),
+	.sd_lba('{sd_lba, sd_lba, sd_lba, sd_lba, fsd_lba, 32'd0, 32'd0}),
+	.sd_rd({nv_sd_rd, 1'b0, fsd_rd, {4{sd_rd}} & scsi_onehot}),
+	.sd_wr({nv_sd_wr, 1'b0, fsd_wr, {4{sd_wr}} & scsi_onehot}),
 	.sd_ack(sd_ack_v),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0, 6'd0}),
+	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0, 6'd0, 6'd0, 6'd0}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
-	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din, fsd_buff_din}),
+	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din, fsd_buff_din, 8'd0, nv_sd_din}),
 	.sd_buff_wr(sd_buff_wr)
 );
 
-assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4]};
+assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4] | sd_ack_v[6]};
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
@@ -293,11 +299,13 @@ end
 ///////////////////////   RESET   ////////////////////////////////
 
 // The KMS magic reset ($C6 $1000A825, hardware-summary 6.2) resets the
-// machine but not the NVRAM image; the OSD/power-up reset rebuilds it.
+// machine but not the NVRAM image; the OSD/power-up reset rebuilds it
+// (unless a valid persisted NVRAM image is mounted on slot 6).
 wire        reset_req;
+reg         nv_rst_req = 0;
 reg   [7:0] kms_reset_cnt = 0;
 always @(posedge clk_sys) begin
-	if (reset_req) kms_reset_cnt <= 8'hFF;
+	if (reset_req || nv_rst_req) kms_reset_cnt <= 8'hFF;
 	else if (kms_reset_cnt != 0) kms_reset_cnt <= kms_reset_cnt - 1'd1;
 end
 
@@ -417,6 +425,71 @@ wire   [7:0] pal_d;
 wire        vbl_pulse;
 wire        led;
 
+// Persistent NVRAM controller (SD slot 6): auto-loads block 0 on mount,
+// auto-saves ~1 second after the guest writes NVRAM (when writable), and
+// supports manual OSD Save/Load NVRAM buttons (status[13]/status[14]).
+wire       nv_dirty;
+reg        nv_mounted = 0, nv_ro = 0;
+reg        nv_busy = 0, nv_loading = 0;
+reg        nv_load_start = 0, nv_load_done = 0;
+reg        nv_old_ack = 0, nv_old_save = 0, nv_old_load = 0, nv_old_mnt = 0;
+reg        nv_save_pend = 0;
+reg [24:0] nv_save_tmr = 0;
+wire       nv_wr_stb = nv_busy && nv_loading && sd_ack_v[6] && sd_buff_wr && (sd_buff_addr[13:6] == 8'd0);
+
+always @(posedge clk_sys) begin
+	nv_load_start <= 1'b0;
+	nv_load_done  <= 1'b0;
+	nv_rst_req    <= 1'b0;
+	nv_old_ack    <= sd_ack_v[6];
+	nv_old_save   <= status[13];
+	nv_old_load   <= status[14];
+	nv_old_mnt    <= img_mounted_v[6];
+
+	if (img_mounted_v[6] && !nv_old_mnt) begin
+		nv_mounted   <= (img_size >= 64'd64);
+		nv_ro        <= img_readonly;
+		nv_save_pend <= 1'b0;
+		nv_save_tmr  <= 25'd0;
+	end
+
+	// Auto-save ~1 s after last guest NVRAM write when a writable image is mounted
+	if (nv_dirty && nv_mounted && !nv_ro) begin
+		nv_save_pend <= 1'b1;
+		nv_save_tmr  <= CLK_SYS_HZ[24:0];
+	end else if (nv_save_pend && nv_save_tmr != 25'd0) begin
+		nv_save_tmr  <= nv_save_tmr - 25'd1;
+	end
+
+	if (sd_ack_v[6] && !nv_old_ack) begin
+		nv_sd_rd <= 1'b0;
+		nv_sd_wr <= 1'b0;
+	end
+
+	if (!nv_busy) begin
+		if ((img_mounted_v[6] && !nv_old_mnt && img_size >= 64'd64) ||
+		    (status[14] && !nv_old_load && nv_mounted)) begin
+			nv_busy       <= 1'b1;
+			nv_loading    <= 1'b1;
+			nv_sd_rd      <= 1'b1;
+			nv_load_start <= 1'b1;
+		end else if (((status[13] && !nv_old_save) || (nv_save_pend && nv_save_tmr == 25'd0)) &&
+		             nv_mounted && !nv_ro) begin
+			nv_busy      <= 1'b1;
+			nv_loading   <= 1'b0;
+			nv_sd_wr     <= 1'b1;
+			nv_save_pend <= 1'b0;
+		end
+	end else if (nv_old_ack && !sd_ack_v[6]) begin
+		nv_busy <= 1'b0;
+		if (nv_loading) begin
+			nv_loading   <= 1'b0;
+			nv_load_done <= 1'b1;
+			nv_rst_req   <= 1'b1;   // soft reset so ROM picks up loaded NVRAM
+		end
+	end
+end
+
 tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 (
 	.clk(clk_sys),
@@ -465,6 +538,14 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.timestamp(timestamp),
 	.pot_on(pot_on),
 	.boot_cmd(boot_cmd),
+	.nv_present(nv_mounted),
+	.nv_load_start(nv_load_start),
+	.nv_load_done(nv_load_done),
+	.nv_wr(nv_wr_stb),
+	.nv_addr(sd_buff_addr[5:0]),
+	.nv_wdata(sd_buff_dout),
+	.nv_rdata(nv_rdata),
+	.nv_dirty(nv_dirty),
 
 	.img_mounted({2'b00, img_mounted_v[3:0]}),
 	.img_readonly(img_readonly),
