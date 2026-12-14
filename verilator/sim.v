@@ -248,6 +248,7 @@ tc_machine machine
 
 	.led(led),
 	.reset_req(reset_req),
+	.audio_in(16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(dbg_berr),

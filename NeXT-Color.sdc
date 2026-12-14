@@ -55,3 +55,11 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 } else {
 	post_message -type critical_warning "NeXT-Color.sdc: clk_cpu/clk_sys not found; CPU2X paths are not constrained as multicycle"
 }
+
+# ----------------------------------------------------------------------------
+# LTC2308 ADC interface (rtl/next_audio_adc.sv, SCK_DIV=2, LONG_CONVST=1)
+# ----------------------------------------------------------------------------
+set_max_delay 18.000 -from [get_ports ADC_SDO]
+set_min_delay  0.000 -from [get_ports ADC_SDO]
+set_max_delay 18.000 -to [get_ports {ADC_SCK ADC_SDI ADC_CONVST}]
+set_min_delay  0.000 -to [get_ports {ADC_SCK ADC_SDI ADC_CONVST}]
