@@ -145,9 +145,11 @@ module dsp56k_core (
     reg [23:0] a0 /*verilator public_flat_rw*/, a1 /*verilator public_flat_rw*/;
     reg [23:0] b0 /*verilator public_flat_rw*/, b1 /*verilator public_flat_rw*/;
     reg  [7:0] a2 /*verilator public_flat_rw*/, b2 /*verilator public_flat_rw*/;
+`ifdef VERILATOR
     reg [15:0] rr [0:7] /*verilator public_flat_rw*/;
     reg [15:0] nn [0:7] /*verilator public_flat_rw*/;
     reg [15:0] mm [0:7] /*verilator public_flat_rw*/;
+`endif
     reg [15:0] sr /*verilator public_flat_rw*/;
     reg  [7:0] omr /*verilator public_flat_rw*/;
     reg  [5:0] sp /*verilator public_flat_rw*/;
@@ -257,29 +259,86 @@ module dsp56k_core (
         .c_bit(d1_bit), .c_jb(d1_jb), .c_bwr(d1_bwr), .c_do(d1_do), .c_rep(d1_rep),
         .c_movem(d1_movem), .bitop(d1_bitop), .jb_set(d1_jb_set), .jb_sub(d1_jb_sub));
 
-    // registered-opcode decoder (later clocks, EL)
-    wire [6:0] dq_cls;  wire [3:0] dq_pk;  wire dq_ispm, dq_alu_und;
-    wire dq_ea1_used, dq_ea2_used, dq_ea6, dq_ea_m6, dq_ea_imm, dq_ea_xtra, dq_acc_delay;
-    wire [2:0] dq_ea1_mode, dq_ea1_rn, dq_ea2_mode, dq_ea2_rn;
-    wire dq_bitaa, dq_bitea, dq_bitpp, dq_bitrg, dq_jbaa, dq_jbea, dq_jbpp, dq_jbrg;
-    wire dq_bit, dq_jb, dq_bwr, dq_do, dq_rep, dq_movem, dq_jb_set, dq_jb_sub;
-    wire [1:0] dq_bitop;
-    dsp56k_dec u_decq (
-        .ir(ir_q), .cls(dq_cls), .ispm(dq_ispm), .pk(dq_pk), .alu_und(dq_alu_und),
-        .ea1_used(dq_ea1_used), .ea1_mode(dq_ea1_mode), .ea1_rn(dq_ea1_rn),
-        .ea2_used(dq_ea2_used), .ea2_mode(dq_ea2_mode), .ea2_rn(dq_ea2_rn),
-        .ea6(dq_ea6), .ea_m6(dq_ea_m6), .ea_imm(dq_ea_imm), .ea_xtra(dq_ea_xtra),
-        .acc_delay(dq_acc_delay),
-        .c_bitaa(dq_bitaa), .c_bitea(dq_bitea), .c_bitpp(dq_bitpp), .c_bitrg(dq_bitrg),
-        .c_jbaa(dq_jbaa), .c_jbea(dq_jbea), .c_jbpp(dq_jbpp), .c_jbrg(dq_jbrg),
-        .c_bit(dq_bit), .c_jb(dq_jb), .c_bwr(dq_bwr), .c_do(dq_do), .c_rep(dq_rep),
-        .c_movem(dq_movem), .bitop(dq_bitop), .jb_set(dq_jb_set), .jb_sub(dq_jb_sub));
+    // registered decode outputs from u_dec1 (captured on E1, used in later clocks / EL)
+    reg  [6:0] dq_cls;
+    reg  [3:0] dq_pk;
+    reg        dq_ispm, dq_alu_und;
+    reg        dq_ea_m6, dq_ea_imm;
+    reg        dq_bitrg, dq_jbrg;
+    reg        dq_jb, dq_bwr, dq_do, dq_jb_set, dq_jb_sub;
+    reg  [1:0] dq_bitop;
+
+    // second EA (PK_XYXY) deferred to cyc == 1 to share u_agu1
+    reg        ea2_pend;
+    reg  [2:0] ea2_rn_q, ea2_mode_q;
+    wire       ea2_do = (state == ST_EXEC) && (cyc == 7'd1) && ea2_pend;
 
     // ------------------------------------------------------------------
-    // AGU (dsp_calc_ea / dsp_update_rn*), E1
+    // AGU register files (R, N, M) in MLAB LUT RAM (1W each)
     // ------------------------------------------------------------------
-    // the address update itself (Hatari dsp_update_rn*) is dsp56k_agu_upd
-    // (dsp56k_agu.sv), one per address unit, its adders in DSP blocks
+    reg  [5:0] sreg;
+    reg        sreg_lim;
+    reg  [2:0] el_w_rn;
+    always @* begin
+        if (dq_ispm)
+            el_w_rn = (dq_pk == PK_RR) ? ir_q[10:8] : ir_q[18:16];
+        else case (dq_cls)
+            C_MOVEC_REG: el_w_rn = ir_q[15] ? ir_q[2:0] : ir_q[10:8];
+            C_MOVEP_0:   el_w_rn = ir_q[10:8];
+            default:     el_w_rn = ir_q[2:0];
+        endcase
+    end
+
+    wire [2:0] agu_rn   = ea2_do ? ea2_rn_q   : d1_ea1_rn;
+    wire [2:0] agu_mode = ea2_do ? ea2_mode_q : d1_ea1_mode;
+    wire [2:0] r_ra1    = e1 ? d1_ea2_rn : ir_q[10:8];
+    wire [2:0] rnm_ra2  = e1 ? sreg[2:0] : el_w_rn;
+
+    reg         el_rr_we, el_nn_we, el_mm_we;
+    reg   [2:0] el_rr_wa, el_nn_wa, el_mm_wa;
+    reg  [15:0] el_rr_wd, el_nn_wd, el_mm_wd;
+
+    wire        agu1_commit;
+    wire [15:0] agu1_newr;
+    wire [16:0] upd1;
+
+    wire        rr_we_boot = (state == ST_IDLE) && run_start && !start_direct;
+    wire        rr_we_e1   = (state == ST_EXEC) && e1 && agu1_commit;
+    wire        rr_we_ea2  = ea2_do && upd1[16];
+    wire        rr_we_el   = (state == ST_EXEC) && el && el_rr_we;
+    wire        rr_we      = rr_we_boot || rr_we_e1 || rr_we_ea2 || rr_we_el;
+    wire  [2:0] rr_wa      = rr_we_boot ? 3'd0      :
+                             rr_we_e1   ? d1_ea1_rn :
+                             rr_we_ea2  ? ea2_rn_q  : el_rr_wa;
+    wire [15:0] rr_wd      = rr_we_boot ? {6'd0, boot_pos} :
+                             rr_we_e1   ? agu1_newr        :
+                             rr_we_ea2  ? upd1[15:0]       : el_rr_wd;
+    wire        nn_we      = (state == ST_EXEC) && el && el_nn_we;
+    wire        mm_we      = (state == ST_EXEC) && el && el_mm_we;
+
+    wire [47:0] rr_q;
+    wire [31:0] nn_q, mm_q;
+    dsp56k_agu_rf #(.NP(3), .RST_VAL(16'h0000)) u_rr (
+        .clk(clk), .rst(rst), .we(rr_we), .wa(rr_wa), .wd(rr_wd),
+        .ra({rnm_ra2, r_ra1, agu_rn}), .q(rr_q));
+    dsp56k_agu_rf #(.NP(2), .RST_VAL(16'h0000)) u_nn (
+        .clk(clk), .rst(rst), .we(nn_we), .wa(el_nn_wa), .wd(el_nn_wd),
+        .ra({rnm_ra2, agu_rn}), .q(nn_q));
+    dsp56k_agu_rf #(.NP(2), .RST_VAL(16'hffff)) u_mm (
+        .clk(clk), .rst(rst), .we(mm_we), .wa(el_mm_wa), .wd(el_mm_wd),
+        .ra({rnm_ra2, agu_rn}), .q(mm_q));
+
+    wire [15:0] rr_p0 = rr_q[15:0];
+    wire [15:0] rr_p1 = rr_q[31:16];
+    wire [15:0] rr_p2 = rr_q[47:32];
+    wire [15:0] nn_p0 = nn_q[15:0];
+    wire [15:0] nn_p1 = nn_q[31:16];
+    wire [15:0] mm_p0 = mm_q[15:0];
+    wire [15:0] mm_p1 = mm_q[31:16];
+
+    // ------------------------------------------------------------------
+    // AGU (dsp_calc_ea / dsp_update_rn*), E1 (and cyc == 1 for PK_XYXY EA2)
+    // ------------------------------------------------------------------
 
     // modifier for an addressing mode
     function automatic [15:0] agu_md(input [2:0] mode, input [15:0] n_s);
@@ -313,26 +372,19 @@ module dsp56k_core (
     endfunction
 
     // AGU pipeline (Hatari agu_pipeline_reg[0] / val[0]) substitution
-    wire [15:0] r1_s = (agu_reg == {3'b010, d1_ea1_rn}) ? agu_val : rr[d1_ea1_rn];
-    wire [15:0] n1_s = (agu_reg == {3'b011, d1_ea1_rn}) ? agu_val : nn[d1_ea1_rn];
-    wire [15:0] m1_s = (agu_reg == {3'b100, d1_ea1_rn}) ? agu_val : mm[d1_ea1_rn];
-    wire [15:0] r2_s = (agu_reg == {3'b010, d1_ea2_rn}) ? agu_val : rr[d1_ea2_rn];
-    wire [15:0] n2_s = (agu_reg == {3'b011, d1_ea2_rn}) ? agu_val : nn[d1_ea2_rn];
-    wire [15:0] m2_s = (agu_reg == {3'b100, d1_ea2_rn}) ? agu_val : mm[d1_ea2_rn];
-    wire [16:0] upd1, upd2;
-    dsp56k_agu_upd u_agu1 (.r(r1_s), .md(agu_md(d1_ea1_mode, n1_s)), .m(m1_s), .u(upd1));
-    dsp56k_agu_upd u_agu2 (.r(r2_s), .md(agu_md(d1_ea2_mode, n2_s)), .m(m2_s), .u(upd2));
-    wire [32:0] agu1 = calc_ea(d1_ea1_mode, rr[d1_ea1_rn], r1_s, upd1, ew1[15:0]);
-    wire [32:0] agu2 = calc_ea(d1_ea2_mode, rr[d1_ea2_rn], r2_s, upd2, ew1[15:0]);
+    wire [15:0] r1_s = (agu_reg == {3'b010, agu_rn}) ? agu_val : rr_p0;
+    wire [15:0] n1_s = (agu_reg == {3'b011, agu_rn}) ? agu_val : nn_p0;
+    wire [15:0] m1_s = (agu_reg == {3'b100, agu_rn}) ? agu_val : mm_p0;
+    wire [15:0] r2_s = (agu_reg == {3'b010, d1_ea2_rn}) ? agu_val : rr_p1;
+    dsp56k_agu_upd u_agu1 (.r(r1_s), .md(agu_md(agu_mode, n1_s)), .m(m1_s), .u(upd1));
+    wire [32:0] agu1 = calc_ea(d1_ea1_mode, rr_p0, r1_s, upd1, ew1[15:0]);
     wire [15:0] agu1_addr = agu1[15:0];
-    wire [15:0] agu1_newr = agu1[31:16];
-    wire        agu1_commit = agu1[32] && d1_ea1_used && (d1_cls != C_LUA);
+    assign      agu1_newr = agu1[31:16];
+    assign      agu1_commit = agu1[32] && d1_ea1_used && (d1_cls != C_LUA);
     // address for an access issued in E1 (modes 0-4 use Rn, mode 6 the next
     // word); modes 5 and 7 are issued one clock later from agu1_addr
     wire [15:0] agu1_fast = (d1_ea1_mode == 3'd6) ? ew1[15:0] : r1_s;
-    wire [15:0] agu2_addr = agu2[15:0];
-    wire [15:0] agu2_newr = agu2[31:16];
-    wire        agu2_commit = agu2[32] && d1_ea2_used;
+    wire [15:0] agu2_addr = r2_s;
 
     // ------------------------------------------------------------------
     // limiter (dsp_pm_read_accu24)
@@ -363,8 +415,6 @@ module dsp56k_core (
     // (registers[A]).  R registers see this instruction's AGU update
     // (Hatari reads them after dsp_calc_ea).
     // ------------------------------------------------------------------
-    reg  [5:0] sreg;
-    reg        sreg_lim;
     reg [23:0] sval;
     reg        sval_l;
     always @* begin
@@ -390,9 +440,9 @@ module dsp56k_core (
             RG_B: if (sreg_lim) begin sval = lim_b[23:0]; sval_l = lim_b[24]; end
             6'h10, 6'h11, 6'h12, 6'h13, 6'h14, 6'h15, 6'h16, 6'h17:
                 sval = (agu1_commit && sreg[2:0] == d1_ea1_rn) ? {8'd0, agu1_newr}
-                                                                 : {8'd0, rr[sreg[2:0]]};
-            6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: sval = {8'd0, nn[sreg[2:0]]};
-            6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: sval = {8'd0, mm[sreg[2:0]]};
+                                                                 : {8'd0, rr_p2};
+            6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: sval = {8'd0, nn_p1};
+            6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: sval = {8'd0, mm_p1};
             RG_LCSAVE: sval = lcsave;
             RG_SR:  sval = {8'd0, sr};
             RG_OMR: sval = {16'd0, omr};
@@ -723,18 +773,20 @@ module dsp56k_core (
     wire [23:0] rd1 = t_wr2 ? rd1_c : rd1_q;
     wire [23:0] rd2 = t_wr2 ? rd2_c : rd2_q;
 
+    // shared bit-mask decoder for bit-ops on memory (RMW) and registers
+    wire [31:0] bit_mask32 = 32'd1 << ir_q[4:0];
+
     // second-phase write data (read-modify-write, memory to memory)
     reg [23:0] aw_wd;
     always @* begin
-        reg [31:0] v, bm;
+        reg [31:0] v;
         v  = {8'd0, rd1_c};
-        bm = 32'd1 << ir_q[4:0];
         aw_wd = rd1_c;
         if (dq_bwr) begin
             case (dq_bitop)
-                2'd0: v = v & ~bm;
-                2'd1: v = v | bm;
-                default: v = v ^ bm;
+                2'd0: v = v & ~bit_mask32;
+                2'd1: v = v | bit_mask32;
+                default: v = v ^ bit_mask32;
             endcase
             aw_wd = v[23:0];
         end
@@ -863,9 +915,6 @@ module dsp56k_core (
     // ------------------------------------------------------------------
     reg [23:0] n_x0, n_x1, n_y0, n_y1, n_a0, n_a1, n_b0, n_b1;
     reg  [7:0] n_a2, n_b2;
-    reg [15:0] n_rr [0:7];
-    reg [15:0] n_nn [0:7];
-    reg [15:0] n_mm [0:7];
     reg [15:0] n_sr;
     reg  [7:0] n_omr;
     reg  [5:0] n_sp;
@@ -932,7 +981,9 @@ module dsp56k_core (
 
         n_x0 = x0; n_x1 = x1; n_y0 = y0; n_y1 = y1;
         n_a0 = a0; n_a1 = a1; n_a2 = a2; n_b0 = b0; n_b1 = b1; n_b2 = b2;
-        for (i = 0; i < 8; i = i + 1) begin n_rr[i] = rr[i]; n_nn[i] = nn[i]; n_mm[i] = mm[i]; end
+        el_rr_we = 1'b0; el_rr_wa = 3'd0; el_rr_wd = 16'd0;
+        el_nn_we = 1'b0; el_nn_wa = 3'd0; el_nn_wd = 16'd0;
+        el_mm_we = 1'b0; el_mm_wa = 3'd0; el_mm_wd = 16'd0;
         n_sr = sr_l; n_omr = omr; n_sp = sp; n_la = la; n_lc = lc; n_lcsave = lcsave;
         n_loop_rep = loop_rep; n_pc_on_rep = pc_on_rep;
         n_int_state = int_state; n_int_cnt = int_cnt; n_int_fetch = int_fetch;
@@ -1065,9 +1116,8 @@ module dsp56k_core (
                     endcase
                     s56 = {{8{v24[23]}}, v24, 24'd0};
                     d56 = ir_q[3] ? acc_b : acc_a;
-                    r56 = {d56[54:0], 1'b0};
-                    if (d56[55] ^ v24[23]) r56 = r56 + s56;
-                    else                   r56 = r56 - s56;
+                    // Single 56-bit add/sub (Quartus AUTO_RESOURCE_SHARING is off by default)
+                    r56 = {d56[54:0], 1'b0} + ((d56[55] ^ v24[23]) ? s56 : ~s56) + {55'd0, ~(d56[55] ^ v24[23])};
                     r56[0] = r56[0] | n_sr[0];
                     if (ir_q[3]) begin n_b2 = r56[55:48]; n_b1 = r56[47:24]; n_b0 = r56[23:0]; end
                     else         begin n_a2 = r56[55:48]; n_a1 = r56[47:24]; n_a0 = r56[23:0]; end
@@ -1084,11 +1134,11 @@ module dsp56k_core (
                         hd[0] = d56[55];
                         hd[1] = d56[55] ^ d56[54];
                         hd[6] = d56[55] ^ d56[54];
-                        n_rr[ir_q[10:8]] = rr[ir_q[10:8]] - 16'd1;
+                        el_rr_we = 1'b1; el_rr_wa = ir_q[10:8]; el_rr_wd = rr_p1 - 16'd1;
                     end else if (n_sr[5]) begin
                         r56 = {d56[55], d56[55:1]};
                         hd[0] = d56[0];
-                        n_rr[ir_q[10:8]] = rr[ir_q[10:8]] + 16'd1;
+                        el_rr_we = 1'b1; el_rr_wa = ir_q[10:8]; el_rr_wd = rr_p1 + 16'd1;
                     end
                     if (ir_q[3]) begin n_b2 = r56[55:48]; n_b1 = r56[47:24]; n_b0 = r56[23:0]; end
                     else         begin n_a2 = r56[55:48]; n_a1 = r56[47:24]; n_a0 = r56[23:0]; end
@@ -1114,7 +1164,7 @@ module dsp56k_core (
                         else            begin n_b2 = d56[55:48]; n_b1 = d56[47:24]; n_b0 = d56[23:0]; end
                         if (ir_q[16]) begin
                             w_en = 1'b1; w_agu = 1'b1;
-                            w_num = {3'b010, ir_q[2:0]}; w_val = {8'd0, rr[ir_q[10:8]]};
+                            w_num = {3'b010, ir_q[2:0]}; w_val = {8'd0, rr_p1};
                         end
                     end
                 end
@@ -1159,11 +1209,10 @@ module dsp56k_core (
                 end
                 C_BCHG_REG, C_BCLR_REG, C_BSET_REG, C_BTST_REG: begin
                     bv = sval_q32;
-                    bm = 32'd1 << ir_q[4:0];
                     case (dq_bitop)
-                        2'd0: bv = bv & ~bm;
-                        2'd1: bv = bv | bm;
-                        default: bv = bv ^ bm;
+                        2'd0: bv = bv & ~bit_mask32;
+                        2'd1: bv = bv | bit_mask32;
+                        default: bv = bv ^ bit_mask32;
                     endcase
                     if (dq_bitop != 2'd3) begin w_en = 1'b1; w_num = ir_q[13:8]; w_val = bv[23:0]; end
                 end
@@ -1233,16 +1282,16 @@ module dsp56k_core (
                 RG_A0: n_a0 = w_val;  RG_B0: n_b0 = w_val;  RG_A1: n_a1 = w_val;  RG_B1: n_b1 = w_val;
                 RG_A2: n_a2 = w_val[7:0];  RG_B2: n_b2 = w_val[7:0];
                 6'h10, 6'h11, 6'h12, 6'h13, 6'h14, 6'h15, 6'h16, 6'h17: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_rr[w_num[2:0]]; end
-                    n_rr[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = rr_p2; end
+                    el_rr_we = 1'b1; el_rr_wa = w_num[2:0]; el_rr_wd = w_val[15:0];
                 end
                 6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_nn[w_num[2:0]]; end
-                    n_nn[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = nn_p1; end
+                    el_nn_we = 1'b1; el_nn_wa = w_num[2:0]; el_nn_wd = w_val[15:0];
                 end
                 6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_mm[w_num[2:0]]; end
-                    n_mm[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = mm_p1; end
+                    el_mm_we = 1'b1; el_mm_wa = w_num[2:0]; el_mm_wd = w_val[15:0];
                 end
                 RG_LCSAVE: n_lcsave = 24'd0;
                 RG_OMR: n_omr = w_val[7:0] & 8'hc7;
@@ -1538,10 +1587,15 @@ module dsp56k_core (
         if (rst) begin
             x0 <= 24'd0; x1 <= 24'd0; y0 <= 24'd0; y1 <= 24'd0;
             a0 <= 24'd0; a1 <= 24'd0; a2 <= 8'd0; b0 <= 24'd0; b1 <= 24'd0; b2 <= 8'd0;
-            for (i = 0; i < 8; i = i + 1) begin rr[i] <= 16'd0; nn[i] <= 16'd0; mm[i] <= 16'hffff; end
 `ifdef VERILATOR
+            for (i = 0; i < 8; i = i + 1) begin rr[i] <= 16'd0; nn[i] <= 16'd0; mm[i] <= 16'hffff; end
             for (i = 0; i < 16; i = i + 1) begin stk_h[i] <= 16'd0; stk_l[i] <= 16'd0; end
 `endif
+            dq_cls <= 7'd0; dq_pk <= 4'd0; dq_ispm <= 1'b0; dq_alu_und <= 1'b0;
+            dq_ea_m6 <= 1'b0; dq_ea_imm <= 1'b0; dq_bitrg <= 1'b0; dq_jbrg <= 1'b0;
+            dq_jb <= 1'b0; dq_bwr <= 1'b0; dq_do <= 1'b0; dq_jb_set <= 1'b0; dq_jb_sub <= 1'b0;
+            dq_bitop <= 2'd0;
+            ea2_pend <= 1'b0; ea2_rn_q <= 3'd0; ea2_mode_q <= 3'd4;
             sr <= 16'd0; omr <= 8'h02; sp <= 6'd0; la <= 16'd0; lc <= 24'd0; lcsave <= 24'd0;
             pc <= 16'd0;
             loop_rep <= 1'b0; pc_on_rep <= 1'b0;
@@ -1561,7 +1615,9 @@ module dsp56k_core (
                             omr <= {6'd0, start_mode};
                             pc  <= (start_mode == 2'd2) ? 16'he000 : 16'd0;
                         end else begin
+`ifdef VERILATOR
                             rr[0] <= {6'd0, boot_pos};
+`endif
                             omr <= 8'h02;
                         end
                     end
@@ -1584,6 +1640,23 @@ module dsp56k_core (
                         if (sr[13]) st_trace <= 1'b1;
                         ir_q <= ir1;
                         ew_q <= ew1;
+                        dq_cls     <= d1_cls;
+                        dq_pk      <= d1_pk;
+                        dq_ispm    <= d1_ispm;
+                        dq_alu_und <= d1_alu_und;
+                        dq_ea_m6   <= d1_ea_m6;
+                        dq_ea_imm  <= d1_ea_imm;
+                        dq_bitrg   <= d1_bitrg;
+                        dq_jbrg    <= d1_jbrg;
+                        dq_jb      <= d1_jb;
+                        dq_bwr     <= d1_bwr;
+                        dq_do      <= d1_do;
+                        dq_jb_set  <= d1_jb_set;
+                        dq_jb_sub  <= d1_jb_sub;
+                        dq_bitop   <= d1_bitop;
+                        ea2_pend   <= d1_ea2_used && (d1_ea2_mode != 3'd4);
+                        ea2_rn_q   <= d1_ea2_rn;
+                        ea2_mode_q <= d1_ea2_mode;
                         ncyc <= cyc_total;
                         cyc_base_q <= cyc_base;
                         ext_p0_q <= ext_p0;
@@ -1592,8 +1665,9 @@ module dsp56k_core (
                         lua_q <= agu1_newr;      // Hatari LUA srcnew
                         lhit_q <= lhit;
                         sval_q <= sval;
+`ifdef VERILATOR
                         if (agu1_commit) rr[d1_ea1_rn] <= agu1_newr;
-                        if (agu2_commit) rr[d1_ea2_rn] <= agu2_newr;
+`endif
                         if (!d1_ispm && d1_cls == C_OPCODE8H_0 && ir1 == 24'h000084) per_soft_reset <= 1'b1;
                         // access plan for a delayed issue
                         q_a1_en <= a1_en; q_a1_we <= a1_we; q_a1_sp <= a1_sp; q_a1_ad <= a1_ad; q_a1_wd <= a1_wd;
@@ -1616,12 +1690,20 @@ module dsp56k_core (
                         rd2_q <= rd2_c;
                         aw_en_q <= 1'b0;
                     end
+                    if (ea2_do) begin
+                        ea2_pend <= 1'b0;
+`ifdef VERILATOR
+                        if (upd1[16]) rr[ea2_rn_q] <= upd1[15:0];
+`endif
+                    end
                     if (el) begin
                         retire <= 1'b1;
                         x0 <= n_x0; x1 <= n_x1; y0 <= n_y0; y1 <= n_y1;
                         a0 <= n_a0; a1 <= n_a1; a2 <= n_a2; b0 <= n_b0; b1 <= n_b1; b2 <= n_b2;
-                        for (i = 0; i < 8; i = i + 1) begin rr[i] <= n_rr[i]; nn[i] <= n_nn[i]; mm[i] <= n_mm[i]; end
 `ifdef VERILATOR
+                        if (el_rr_we) rr[el_rr_wa] <= el_rr_wd;
+                        if (el_nn_we) nn[el_nn_wa] <= el_nn_wd;
+                        if (el_mm_we) mm[el_mm_wa] <= el_mm_wd;
                         if (wa_h) stk_h[wa_i] <= wa_hv;
                         if (wa_l) stk_l[wa_i] <= wa_lv;
                         if (wb_h) begin stk_h[wb_i] <= wb_hv; stk_l[wb_i] <= wb_lv; end
@@ -1649,7 +1731,7 @@ module dsp56k_core (
         end
     end
 `ifdef VERILATOR
-    // u_stk must read exactly what the register stack (shadow) holds
+    // u_stk and u_rr/u_nn/u_mm must match their shadow arrays on every clock
     always @(posedge clk) begin
         if (!rst) begin
             if (stk_qh[15:0]  != stk_h[sp[3:0]]    || stk_ql[15:0]  != stk_l[sp[3:0]] ||
@@ -1657,6 +1739,12 @@ module dsp56k_core (
                 (el && (stk_qh[47:32] != stk_h[stk_ki] || stk_ql[47:32] != stk_l[stk_ki] ||
                         stk_qh[63:48] != stk_h[stk_ki - 4'd1] || stk_ql[63:48] != stk_l[stk_ki - 4'd1]))) begin
                 $display("dsp56k_core: u_stk differs from the stack shadow (sp %0d ki %0d)", sp, stk_ki);
+                $fatal(1);
+            end
+            if (rr_p0 != rr[agu_rn] || rr_p1 != rr[r_ra1] || rr_p2 != rr[rnm_ra2] ||
+                nn_p0 != nn[agu_rn] || nn_p1 != nn[rnm_ra2] ||
+                mm_p0 != mm[agu_rn] || mm_p1 != mm[rnm_ra2]) begin
+                $display("dsp56k_core: u_rr/u_nn/u_mm differs from shadow!");
                 $fatal(1);
             end
         end
