@@ -200,6 +200,15 @@ module tc_mccs1850 #(
 	// power button (from the keyboard layer): a pulse requests power-down/on events like the real button
 	input             power_key,
 	output            power_int,          // level: the chip's interrupt output -> interrupt status bit 2 (INT_POWER). Must be 0 normally.
+	// persistent NVRAM load/save port (HPS SD slot, clk domain; tie low if unused)
+	input             nv_present,         // 1 = an NVRAM backing file is mounted
+	input             nv_load_start,      // 1-cycle pulse: starting a 64-byte load
+	input             nv_load_done,       // 1-cycle pulse: 64-byte load finished (validates checksum)
+	input             nv_wr,              // 1-cycle write strobe during load
+	input       [5:0] nv_addr,            // byte address 0..63 (load write / save read)
+	input       [7:0] nv_wdata,           // byte written during load
+	output reg  [7:0] nv_rdata,           // registered byte read for save
+	output            nv_dirty,           // 1-cycle pulse when guest writes NVRAM
 	// debug
 	output      [7:0] dbg_last_reg        // last register address accessed
 );
@@ -221,7 +230,43 @@ wire [5:0] ram_ra;
 
 always @(posedge clk) begin
 	if (ram_we) nvram[ram_wa] <= ram_wd;
-	ram_q <= nvram[ram_ra];
+	ram_q    <= nvram[ram_ra];
+	nv_rdata <= nvram[nv_addr];
+end
+
+//----------------------------------------------------------------------------
+// persistent NVRAM load validation (checksum + magic nibble == 9)
+//----------------------------------------------------------------------------
+
+reg        nv_valid    = 1'b0;
+reg        nv_magic_ok = 1'b0;
+reg [15:0] nv_chk_sum  = 16'd0;
+reg  [7:0] nv_ck_hi    = 8'd0, nv_ck_lo = 8'd0;
+
+wire [15:0] nv_add = nv_addr[0] ? {8'h00, nv_wdata} : {nv_wdata, 8'h00};
+wire [16:0] nv_s   = {1'b0, nv_chk_sum} + {1'b0, nv_add};
+wire [15:0] nv_f   = nv_s[15:0] + {15'd0, nv_s[16]};
+wire        nv_chk_ok = nv_magic_ok && (~nv_chk_sum != 16'h0000) &&
+                        ({nv_ck_hi, nv_ck_lo} == ~nv_chk_sum);
+
+always @(posedge clk) begin
+	if (!nv_present) begin
+		nv_valid <= 1'b0;
+	end else begin
+		if (nv_load_start) begin
+			nv_magic_ok <= 1'b0;
+			nv_chk_sum  <= 16'd0;
+			nv_ck_hi    <= 8'd0;
+			nv_ck_lo    <= 8'd0;
+		end
+		if (nv_wr) begin
+			if (nv_addr == 6'd0)  nv_magic_ok <= (nv_wdata[7:4] == 4'h9);
+			if (nv_addr < 6'd30)  nv_chk_sum  <= nv_f;
+			if (nv_addr == 6'd30) nv_ck_hi    <= nv_wdata;
+			if (nv_addr == 6'd31) nv_ck_lo    <= nv_wdata;
+		end
+		if (nv_load_done) nv_valid <= nv_chk_ok;
+	end
 end
 
 //----------------------------------------------------------------------------
@@ -273,11 +318,25 @@ wire [16:0] bld_s   = {1'b0, bld_sum} + {1'b0, bld_add};
 wire [15:0] bld_f   = bld_s[15:0] + {15'd0, bld_s[16]};   // end-around carry
 
 always @(posedge clk) begin
-	if (config_reset) begin
-		// restart while held; the build runs after it is released
-		bld_run <= 1'b1;
-		bld_k   <= 6'd0;
-		bld_sum <= 16'd0;
+	if (nv_load_done) begin
+		if (nv_chk_ok) begin
+			bld_run <= 1'b0;
+			bld_all <= 1'b0;
+		end else begin
+			// blank or corrupt NVRAM file: initialize with clean default image
+			bld_run <= 1'b1;
+			bld_all <= 1'b1;
+			bld_k   <= 6'd0;
+			bld_sum <= 16'd0;
+		end
+	end
+	else if (config_reset) begin
+		// rebuild default image unless a valid persisted NVRAM image is mounted
+		if (!(nv_present && nv_valid)) begin
+			bld_run <= 1'b1;
+			bld_k   <= 6'd0;
+			bld_sum <= 16'd0;
+		end
 	end
 	else if (bld_run) begin
 		if (bld_k < 6'd30) bld_sum <= bld_f;
@@ -310,9 +369,10 @@ wire [7:0] wr_byte = {sh[6:0], rtc_din};
 wire       commit  = step && (nph == 5'd16) && a_wr && !reset && !config_reset;
 
 assign ram_ra = {addr[6], addr[4:0]};
-assign ram_we = bld_run ? 1'b1 : (commit && !a_clk);
-assign ram_wa = bld_run ? bld_k : {addr[6], addr[4:0]};
-assign ram_wd = bld_run ? bld_d : wr_byte;
+assign ram_we = nv_wr ? 1'b1     : bld_run ? 1'b1  : (commit && !a_clk);
+assign ram_wa = nv_wr ? nv_addr  : bld_run ? bld_k : {addr[6], addr[4:0]};
+assign ram_wd = nv_wr ? nv_wdata : bld_run ? bld_d : wr_byte;
+assign nv_dirty = commit && !a_clk;
 
 //----------------------------------------------------------------------------
 // clock, alarm, status, control
