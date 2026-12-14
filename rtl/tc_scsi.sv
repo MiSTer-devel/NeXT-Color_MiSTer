@@ -278,6 +278,8 @@ reg  [2:0] eject_unit = 0;
 reg  [7:0] disk_ro_v = 0;
 reg [31:0] img_blocks_v [0:N_UNITS-1];      // disk size in 512 byte blocks
 reg  [2:0] t_unit = 0;           // target the connected command addresses
+reg        win_act;              // a window transfer owns the CD-ROM slot
+reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
 wire [1:0] t_uidx = uidx(t_unit);
 assign sd_unit = win_act ? 3'd3 : t_unit;   // windows live on the CD-ROM slot
 
@@ -347,7 +349,6 @@ localparam [31:0] WIN_RESP = 32'h7E00_0000, WIN_CMD = 32'h7D00_0000;
 reg [31:0] win_lba;
 reg  [9:0] win_alloc;            // the CDB's allocation length, clamped to a block
 reg [15:0] win_len;              // bytes 510..511 of the response block
-reg        win_act;              // a window transfer owns the CD-ROM slot
 reg        msel;                 // the DATA OUT in flight is a MODE SELECT list
 reg  [5:0] fwd_ret;              // state after a forwarded command's block write
 
@@ -370,11 +371,13 @@ reg  [5:0] xst;
 reg        sel_atn;              // current select has an identify message
 reg  [7:0] cdb0, cdb1, cdb2, cdb3, cdb4, cdb5, cdb6, cdb7, cdb8, cdb9;
 reg  [3:0] cdb_n;
-reg        sel_stop, cdb_ti;
+reg        sel_stop, sel_dma, cdb_ti;
 reg        ti_aux_in, ti_aux_out;
 reg        ti_dma_started;
 reg  [2:0] ti_phase;
 reg        mi_held, msg_resume;
+reg        atn_pend;
+reg  [2:0] atn_ret_phase;
 reg        msg_len_pending, msg_reject;
 reg  [7:0] msg_left;
 
@@ -397,6 +400,7 @@ wire ti_out_last = mode_dma ? (counter == 1) : (fifoflags == 1);
 
 reg  [1:0] rd_ret;               // X_RD_SECT return: 0 = dispatch, 1 = DMA, 2 = PIO
 reg        pad_mode;             // transfer without the memory channel
+reg        pad_single;           // non-DMA 0x18 transfers a single pad byte
 reg [31:0] word_buf;
 reg  [2:0] do_rem;               // bytes left to unpack from a DMA word
 
@@ -508,7 +512,10 @@ wire in_sd_rd = ((xst == X_SD_RD_GO) || (xst == X_SD_RD_ACK) ||
                 (sd_ack || sd_read_owned);
 wire in_sd_wr = (xst == X_SD_WR_GO) || (xst == X_SD_WR_ACK) ||
                 (xst == X_CMD_GO) || (xst == X_CMD_ACK);
-assign sd_busy = sd_rd | sd_wr | sd_read_owned | in_sd_wr | win_act;
+assign sd_busy = sd_rd | sd_wr | sd_read_owned | in_sd_wr | win_act | sd_abort_wait |
+                 (xst == X_RD_SECT) | (xst == X_SD_RD_GO) | (xst == X_SD_RD_ACK) |
+                 (xst == X_WR_SECT) | (xst == X_WIN_GO)   | (xst == X_CMD_FILL) |
+                 (xst == X_CMD_GO);
 
 reg        eng_we;
 reg  [8:0] eng_addr;
@@ -653,7 +660,9 @@ task automatic esp_disconnect_reset;
 		cmd_busy <= 0;
 		ti_aux_in <= 0; ti_aux_out <= 0;
 		ti_dma_started <= 0;
+		sel_dma <= 0;
 		mi_held <= 0; msg_resume <= 0;
+		atn_pend <= 0; atn_ret_phase <= PHASE_CD;
 		phase <= PHASE_DO;
 		intstatus <= INTR_DC;
 		dma_flush_count <= 0;
@@ -664,6 +673,7 @@ task automatic esp_disconnect_reset;
 		dly_us <= ESP_DELAY_US;
 		xst <= X_INT_WAIT;
 		ch_req <= 0;
+		if (sd_ack_in) sd_abort_wait <= 1;
 		sd_rd <= 0;
 		sd_wr <= 0;
 		sd_read_owned <= 0;
@@ -675,10 +685,12 @@ endtask
 task automatic hard_reset;
 	begin
 		cmd_busy <= 0;
+		flp_active <= 0;
 		ti_aux_in <= 0; ti_aux_out <= 0;
 		ti_dma_started <= 0;
-		sel_stop <= 0; cdb_ti <= 0;
+		sel_stop <= 0; sel_dma <= 0; cdb_ti <= 0;
 		mi_held <= 0; msg_resume <= 0;
+		atn_pend <= 0; atn_ret_phase <= PHASE_CD;
 		msg_len_pending <= 0; msg_reject <= 0; msg_left <= 0;
 		// esp_reset_hard() + esp_reset_soft() in esp.c
 		clockconv <= 8'h02;
@@ -689,6 +701,7 @@ task automatic hard_reset;
 		status <= status & ~(STAT_INT|STAT_VGC|STAT_PE|STAT_GE|STAT_TC);
 		intstatus <= 8'h00;
 		mode_dma <= 0;
+		pad_mode <= 0; pad_single <= 0;
 		dma_flush_count <= 0;
 		dma_flush_return <= X_IDLE;
 		dma_flush_active <= 0;
@@ -703,6 +716,7 @@ task automatic hard_reset;
 		transfer_reported <= 0;
 		xst <= X_IDLE;
 		ch_req <= 0;
+		if (sd_ack_in) sd_abort_wait <= 1;
 		sd_rd <= 0;
 		sd_wr <= 0;
 		sd_read_owned <= 0;
@@ -729,22 +743,24 @@ task automatic cdb_receive;
 		endcase
 		cdb_n <= cdb_n + 1'd1;
 		if (cdb_n != 0 && cdb_n + 1'd1 == cdb_length(cdb0[7:5])) begin
-			if (cdb_ti && mode_dma && ch_enable && ch_at_limit) dma_hit_limit;
+			if (mode_dma && ch_enable && ch_at_limit) dma_hit_limit;
 			ti_aux_out <= 0;
+			sel_dma <= 0;
 			xst <= X_DISPATCH;
 		end
 	end
 endtask
 
-// This asynchronous disk accepts IDENTIFY and NOP. Other messages,
-// including complete extended negotiation messages, receive MESSAGE
-// REJECT. Keep parsing across TI boundaries if the host splits a message.
+// This asynchronous disk accepts IDENTIFY, NOP, ABORT and BUS DEVICE RESET.
+// Other messages, including complete extended negotiation messages, receive
+// MESSAGE REJECT immediately upon message completion.
 task automatic message_receive;
 	input [7:0] v;
-	reg complete, reject;
+	reg complete, reject, abort_cmd;
 	begin
 		complete = 0;
 		reject = msg_reject;
+		abort_cmd = 0;
 		if (msg_len_pending) begin
 			msg_len_pending <= 0;
 			msg_left <= v;
@@ -761,15 +777,48 @@ task automatic message_receive;
 		else begin
 			complete = 1;
 			if (v[7]) begin t_lun <= v[2:0]; sel_atn <= 1; end
-			else if (v != 8'h08) reject = 1;
+			else if (v == 8'h06 || v == 8'h0C) begin
+				abort_cmd = 1;
+				if (v == 8'h0C) begin
+					sense_code[t_uidx] <= SC_NO_ERROR;
+					sense_valid[t_uidx] <= 0;
+					sense_info[t_uidx] <= 0;
+				end
+			end
+			else if (v != 8'h08 && v != 8'h07) reject = 1;
 		end
 		msg_reject <= reject;
-		if (complete && ti_out_last) begin
-			phase <= reject ? PHASE_MI : PHASE_CD;
-			t_message <= reject ? 8'h07 : 8'h00;
-			msg_resume <= reject;
-			mi_held <= 0;
+		if (abort_cmd) begin
 			msg_reject <= 0;
+			esp_disconnect_reset;
+		end
+		else if (complete) begin
+			if (reject) begin
+				phase <= PHASE_MI;
+				t_message <= 8'h07;
+				msg_resume <= 1;
+				mi_held <= 0;
+				msg_reject <= 0;
+			end
+			else if (sel_dma && sel_stop) begin
+				msg_reject <= 0;
+				sel_dma <= 0;
+				ti_aux_out <= 0;
+				if (ch_enable && ch_at_limit) dma_hit_limit;
+				intstatus <= INTR_BS | INTR_FC;
+				esp_irq(ESP_DELAY_US);
+			end
+			else if (sel_dma || ti_out_last) begin
+				phase <= atn_ret_phase;
+				t_message <= 8'h00;
+				msg_resume <= 0;
+				mi_held <= 0;
+				msg_reject <= 0;
+				if (sel_dma) begin
+					ti_phase <= PHASE_CD;
+					seqstep <= 8'h03;
+				end
+			end
 		end
 	end
 endtask
@@ -849,9 +898,13 @@ task automatic start_command;
 			7'h02: hard_reset;            // reset chip
 			7'h03: begin                  // reset SCSI bus
 				cmd_busy <= 0;
+				flp_active <= 0;
+				sel_dma <= 0;
 				mi_held <= 0; msg_resume <= 0;
+				atn_pend <= 0; atn_ret_phase <= PHASE_CD;
 				msg_len_pending <= 0; msg_reject <= 0; msg_left <= 0;
 				mode_dma <= 0;
+				pad_mode <= 0; pad_single <= 0;
 				dma_flush_count <= 0;
 				dma_flush_active <= 0;
 				flush_mid <= 0;
@@ -863,9 +916,12 @@ task automatic start_command;
 				cmd_waiting <= 0;
 				xst <= X_IDLE;
 				ch_req <= 0;
+				if (sd_ack_in) sd_abort_wait <= 1;
 				sd_rd <= 0;
 				sd_wr <= 0;
 				sd_read_owned <= 0;
+				win_act <= 0;
+				msel <= 0;
 				if (!configuration[6]) begin         // !CFG1_RESREPT
 					intstatus <= INTR_RST;
 					phase <= PHASE_DO;
@@ -876,10 +932,12 @@ task automatic start_command;
 			end
 			7'h10: begin                 // transfer information
 				transfer_reported <= 0;
+				sel_dma <= 0;
 				// TI transfers information in every initiator phase. PIO
 				// ignores the transfer counter; DMA counts bytes accepted
 				// by the target/controller, including FIFO-routed DMA.
 				pad_mode <= 0;
+				pad_single <= 0;
 				gap_us <= v[7] ? SECTOR_US : 9'd0;
 				ti_phase <= phase;
 				if (!cmd_busy || (phase == PHASE_MI && mi_held)) begin
@@ -904,9 +962,17 @@ task automatic start_command;
 				xst <= X_ICCS1;
 			end
 			7'h12: begin                 // message accepted
-				if (msg_resume && mi_held) begin
+				if (atn_pend && mi_held) begin
+					atn_pend <= 0;
 					msg_resume <= 0; mi_held <= 0;
-					phase <= PHASE_CD;
+					atn_ret_phase <= PHASE_CD;
+					phase <= PHASE_MO;
+					intstatus <= INTR_BS;
+					esp_irq(ESP_DELAY_US);
+				end
+				else if (msg_resume && mi_held) begin
+					msg_resume <= 0; mi_held <= 0;
+					phase <= atn_ret_phase;
 					intstatus <= INTR_BS;
 					esp_irq(ESP_DELAY_US);
 				end
@@ -914,18 +980,44 @@ task automatic start_command;
 			end
 			7'h18: begin                 // transfer pad
 				transfer_reported <= 0;
+				sel_dma <= 0;
 				pad_mode <= 1;
+				pad_single <= !v[7];
 				xst <= (phase == PHASE_DI) ? X_DI_CHK :
 				       (phase == PHASE_DO) ? X_DO_CHK : X_IDLE;
 			end
+			7'h1A: begin                 // set ATN
+				if (!cmd_busy) begin
+					command0 <= 0;
+					command1 <= 0;
+					cmd_waiting <= 0;
+					intstatus <= intstatus | INTR_ILL;
+					dly_us <= 25'd20;
+					xst <= X_INT_WAIT;
+				end
+				else begin
+					if (mi_held) atn_pend <= 1;
+					else begin
+						if (phase != PHASE_MO) atn_ret_phase <= phase;
+						phase <= PHASE_MO;
+					end
+					cmd_inprogress <= 0;
+				end
+			end
+			7'h27: esp_disconnect_reset; // disconnect
 			7'h41, 7'h42, 7'h43: begin   // select, select with ATN, ATN and stop
 				// A select aborts whatever transfer state was left behind,
 				// including an in-flight memory request (tc_tdma finishes
 				// that word and drops its acknowledge).
 				ch_req <= 0;
+				flp_active <= 0;
+				if (sd_ack_in) sd_abort_wait <= 1;
 				sd_rd <= 0;
 				sd_wr <= 0;
 				sd_read_owned <= 0;
+				win_act <= 0;
+				msel <= 0;
+				pad_mode <= 0; pad_single <= 0;
 				seqstep <= 8'h00;
 				dma_flush_count <= 0;
 				dma_flush_active <= 0;
@@ -933,8 +1025,10 @@ task automatic start_command;
 				dma_irq_resume <= 0;
 				sel_atn <= v[1];
 				sel_stop <= (v[6:0] == 7'h43);
+				sel_dma <= 0;
 				cdb_ti <= 0;
 				mi_held <= 0; msg_resume <= 0;
+				atn_pend <= 0; atn_ret_phase <= PHASE_CD;
 				msg_len_pending <= 0; msg_reject <= 0; msg_left <= 0;
 				cdb_n <= 0;
 				if (!has_unit(selectbusid[2:0]) ||
@@ -952,10 +1046,24 @@ task automatic start_command;
 				else begin
 					cmd_busy <= 1;
 					t_unit <= selectbusid[2:0];
-					xst <= v[1] ? X_SEL_MSG : X_SEL_CDB;
+					if (v[7]) begin
+						sel_dma <= 1;
+						ti_aux_out <= 1;
+						gap_us <= 0;
+						phase <= v[1] ? PHASE_MO : PHASE_CD;
+						ti_phase <= v[1] ? PHASE_MO : PHASE_CD;
+						seqstep <= v[1] ? 8'h01 : 8'h03;
+						if (!v[1]) t_lun <= 0;
+						xst <= X_TI_OUT;
+					end
+					else xst <= v[1] ? X_SEL_MSG : X_SEL_CDB;
 				end
 			end
 			7'h44: cmd_inprogress <= 0; // enable selection, no reselections
+			7'h45: begin                // disable selection/reselection
+				intstatus <= INTR_FC;
+				esp_irq(ESP_DELAY_US);
+			end
 			default: begin              // unimplemented: illegal command
 				// esp_command_clear() is immediate; command execution itself
 				// remains in progress until software acknowledges INTR_ILL.
@@ -1064,18 +1172,20 @@ always @(posedge clk) begin
 		buf_pos <= 0; buf_limit <= 0; buf_disk <= 0;
 		fill_idx <= 0;
 		win_lba <= 0; win_alloc <= 0; win_len <= 0; win_act <= 0;
+		sd_abort_wait <= 0;
 		msel <= 0; fwd_ret <= X_IDLE; cd_fwd_stb <= 0;
 		xst <= X_IDLE;
 		sel_atn <= 0;
 		cdb0 <= 0; cdb1 <= 0; cdb2 <= 0; cdb3 <= 0; cdb4 <= 0;
 		cdb5 <= 0; cdb6 <= 0; cdb7 <= 0; cdb8 <= 0; cdb9 <= 0;
 		cdb_n <= 0;
-		sel_stop <= 0; cdb_ti <= 0;
+		sel_stop <= 0; sel_dma <= 0; cdb_ti <= 0;
 		ti_aux_in <= 0; ti_aux_out <= 0; ti_phase <= PHASE_DO;
 		ti_dma_started <= 0;
 		mi_held <= 0; msg_resume <= 0;
+		atn_pend <= 0; atn_ret_phase <= PHASE_CD;
 		msg_len_pending <= 0; msg_reject <= 0; msg_left <= 0;
-		rd_ret <= 0; pad_mode <= 0;
+		rd_ret <= 0; pad_mode <= 0; pad_single <= 0;
 		gap_us <= 0;
 		flp_active <= 0;
 		cmd_busy <= 0;
@@ -1098,6 +1208,7 @@ always @(posedge clk) begin
 		flp_done <= 0;
 		cd_fwd_stb <= 0;
 		ack <= 0;
+		if (sd_abort_wait && !sd_ack_in) sd_abort_wait <= 0;
 		// the response length rides in the block's last two bytes
 		if (in_sd_rd && win_act && sd_buff_wr && !sd_bhigh) begin
 			if (sd_baddr == 9'd510) win_len[15:8] <= sd_buff_dout;
@@ -1133,7 +1244,16 @@ always @(posedge clk) begin
 		// abandoned the floppy transfer with flp_active still set -
 		// after which the channel was closed to the floppy for good.
 		// Hand over only between commands.
-		if (flp_select && flp_pend && !flp_active && !cmd_busy &&
+		// If the floppy controller timed out (ST1_OR), reset, or surrendered
+		// CTRL_82077 before a sector transfer finished, release flp_active so
+		// it cannot poison subsequent SCSI transfers.
+		if (flp_active && (!flp_select || !flp_req) && !ch_req) begin
+			flp_active <= 0;
+			dma_buf_size <= 0;
+			dma_buf_limit <= 0;
+			if (!cmd_busy) xst <= X_IDLE;
+		end
+		else if (flp_select && flp_pend && !flp_active && !cmd_busy &&
 		    (xst == X_IDLE)) begin
 			flp_pend <= 0;
 			flp_active <= 1;
@@ -1141,6 +1261,7 @@ always @(posedge clk) begin
 			buf_limit  <= flp_len[9:0];
 			buf_disk   <= 0;
 			pad_mode   <= 0;
+			pad_single <= 0;
 			counter    <= {6'd0, flp_len};
 			phase      <= flp_wr ? PHASE_DI : PHASE_DO;
 			xst        <= flp_wr ? X_DI_CHK : X_DO_CHK;
@@ -1149,7 +1270,7 @@ always @(posedge clk) begin
 		//------------------------------------------------------------
 		// execution engine
 		//------------------------------------------------------------
-		case (xst)
+		else case (xst)
 		X_IDLE: ;
 
 		// select: pop the identify message
@@ -1468,7 +1589,7 @@ always @(posedge clk) begin
 				sd_read_owned <= 1;
 				xst <= X_WIN_ACK;
 			end
-			else if (!sd_hold && !win_act) begin
+			else if (!sd_hold && !sd_abort_wait && !win_act) begin
 				sd_rd <= 1;
 				win_act <= 1;
 				win_len <= 0;
@@ -1517,7 +1638,7 @@ always @(posedge clk) begin
 				sd_wr <= 0;
 				xst <= X_CMD_ACK;
 			end
-			else if (!sd_hold && !win_act) begin
+			else if (!sd_hold && !sd_abort_wait && !win_act) begin
 				sd_wr <= 1;
 				win_act <= 1;
 			end
@@ -1555,7 +1676,7 @@ always @(posedge clk) begin
 			if (blockcounter == 0) begin
 				phase <= PHASE_ST;
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
-				       (dma_control[4] ? X_DI_CHK : X_FDI_CHK) :
+				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
 				       (rd_ret == 2'd2) ? X_PIO_RD :
 				       X_POSTCMD;
 			end
@@ -1570,19 +1691,19 @@ always @(posedge clk) begin
 				sense_info[t_uidx] <= lba;
 				phase <= PHASE_ST;
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
-				       (dma_control[4] ? X_DI_CHK : X_FDI_CHK) :
+				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
 				       (rd_ret == 2'd2) ? X_PIO_RD :
 				       X_POSTCMD;
 			end
 		end
 
 		X_SD_RD_GO: begin
-			sd_rd <= 1;
 			if (sd_ack) begin
 				sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_SD_RD_ACK;
 			end
+			else if (!sd_hold && !sd_abort_wait) sd_rd <= 1;
 		end
 
 		X_SD_RD_ACK: begin
@@ -1596,7 +1717,7 @@ always @(posedge clk) begin
 				lba <= lba + 1'd1;
 				blockcounter <= blockcounter - 1'd1;
 				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
-				       (dma_control[4] ? X_DI_CHK : X_FDI_CHK) :
+				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
 				       (rd_ret == 2'd2) ? X_PIO_RD :
 				       X_POSTCMD;
 			end
@@ -1614,16 +1735,17 @@ always @(posedge clk) begin
 				sense_valid[t_uidx] <= 1;
 				sense_info[t_uidx] <= lba;
 				phase <= PHASE_ST;
-				xst <= (!mode_dma || !dma_control[4] || fifoflags != 0) ? X_FDO : X_DO_CHK;
+				xst <= pad_mode ? X_DO_CHK :
+				       (!mode_dma || !dma_control[4] || fifoflags != 0) ? X_FDO : X_DO_CHK;
 			end
 		end
 
 		X_SD_WR_GO: begin
-			sd_wr <= 1;
 			if (sd_ack) begin
 				sd_wr <= 0;
 				xst <= X_SD_WR_ACK;
 			end
+			else if (!sd_hold && !sd_abort_wait) sd_wr <= 1;
 		end
 
 		X_SD_WR_ACK: begin
@@ -1637,7 +1759,8 @@ always @(posedge clk) begin
 				if (blockcounter == 16'd1) phase <= PHASE_ST;
 				// The controller FIFO always precedes external-DMA residual
 				// bytes, and MODE_DMA is sampled live at every I/O event.
-				xst <= (!mode_dma || !dma_control[4] || fifoflags != 0) ? X_FDO : X_DO_PUT;
+				xst <= pad_mode ? X_DO_CHK :
+				       (!mode_dma || !dma_control[4] || fifoflags != 0) ? X_FDO : X_DO_PUT;
 			end
 		end
 
@@ -1661,9 +1784,13 @@ always @(posedge clk) begin
 				end
 			end
 			else if (pad_mode) begin
-				if (counter == 0) begin
+				if (mode_dma && counter == 0) begin
 					intstatus <= INTR_BS;
 					status[4] <= 1'b1;
+					esp_irq(ESP_DELAY_US);
+				end
+				else if (!mode_dma && !pad_single) begin
+					intstatus <= INTR_BS;
 					esp_irq(ESP_DELAY_US);
 				end
 				else if (phase != PHASE_DI) begin
@@ -1747,7 +1874,8 @@ always @(posedge clk) begin
 
 		X_DI_GET: begin
 			buf_pos <= buf_pos + 1'd1;
-			counter <= counter - 1'd1;
+			if (!pad_mode || mode_dma) counter <= counter - 1'd1;
+			else pad_single <= 0;
 			if (!flp_active && buf_pos + 1'd1 >= buf_limit) begin
 				if (!buf_disk || blockcounter == 0) phase <= PHASE_ST;
 				else if (lba >= img_blocks) begin
@@ -1893,9 +2021,13 @@ always @(posedge clk) begin
 		X_DO_CHK: begin
 			if (!flp_active && transfer_reported) xst <= X_IDLE;
 			else if (pad_mode) begin
-				if (counter == 0) begin
+				if (mode_dma && counter == 0) begin
 					intstatus <= INTR_BS;
 					status[4] <= 1'b1;
+					esp_irq(ESP_DELAY_US);
+				end
+				else if (!mode_dma && !pad_single) begin
+					intstatus <= INTR_BS;
 					esp_irq(ESP_DELAY_US);
 				end
 				else if (phase != PHASE_DO) begin
@@ -1970,16 +2102,17 @@ always @(posedge clk) begin
 
 		X_DO_PUT: begin
 			if (pad_mode) begin
-				if (do_rem == 0 || counter == 0 || phase != PHASE_DO)
+				if (do_rem == 0 || (mode_dma ? (counter == 0) : !pad_single) || phase != PHASE_DO)
 					xst <= X_DO_CHK;
 				else begin
+					do_rem <= do_rem - 1'd1;
 					eng_we <= 1;
 					eng_addr <= buf_pos[8:0];
 					eng_wd <= word_buf[31:24];
 					word_buf <= {word_buf[23:0], 8'h00};
-					do_rem <= do_rem - 1'd1;
 					buf_pos <= buf_pos + 1'd1;
-					counter <= counter - 1'd1;
+					if (mode_dma) counter <= counter - 1'd1;
+					else pad_single <= 0;
 					if (buf_pos + 1'd1 == buf_limit) begin
 						if (buf_disk) xst <= X_WR_SECT;
 						else if (msel) begin msel <= 0; fill_idx <= 0; fwd_ret <= X_DO_CHK; phase <= PHASE_ST; xst <= X_CMD_FILL; end
@@ -2117,10 +2250,16 @@ always @(posedge clk) begin
 			if (cpu_fifo_access || (mode_dma && gap_us != 0)) ;
 			else if (phase != ti_phase || (mode_dma && counter == 0) ||
 			         (!mode_dma && fifoflags == 0)) begin
-				intstatus <= INTR_BS;
+				intstatus <= sel_dma ? (INTR_BS | INTR_FC) : INTR_BS;
+				if (sel_dma) begin
+					command0 <= 0;
+					command1 <= 0;
+					cmd_waiting <= 0;
+				end
 				if (mode_dma && counter == 0) status[4] <= 1;
 				if (mode_dma && ch_enable && ch_at_limit) dma_hit_limit;
 				ti_aux_out <= 0;
+				sel_dma <= 0;
 				esp_irq(ESP_DELAY_US);
 			end
 			else if (ti_out_fifo || (mode_dma && dma_control[4] && ch_enable &&
