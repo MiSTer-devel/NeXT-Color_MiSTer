@@ -132,23 +132,50 @@ reg         line_valid = 0;
 // clk_sys and read on clk_ram only after the write pointer that publishes
 // them has crossed (wq_pend_n).  The pointers are never reset: queued
 // writes drain across a machine reset.
-wire [54:0] wq_q;
+// The posted-write queue (eight 64-bit QWORD entries on clk_sys, preceded by
+// a 1-QWORD write-combining register wc_*): consecutive 32-bit or byte/word
+// writes to the same aligned 64-bit QWORD addr[20:3] coalesce on clk_sys and
+// drain to DDR3 as a single 64-bit write transaction, doubling VRAM fill/blit
+// DDR3 write bandwidth and effective queue capacity.
+wire [89:0] wq_q;
 wire        wq_full, wq_empty;
 reg   [3:0] wq_wp = 0;             // clk_sys: next free slot (bit 3 = wrap)
 reg   [3:0] wq_rp = 0;             // clk_ram: next slot to drain
-// a beat write waits out the cycle a direct push takes the queue
-wire        wq_push_bus = !reset && !wp_valid && req && we && !c_busy && !ack && !wq_full;
-wire        wq_push = wp_valid || wq_push_bus;
-wire [54:0] wq_push_data = wp_valid ? {wp_addr, wp_data, wp_be} : {addr, wdata, be};
+
+// Single-QWORD write-combining stage ahead of the 8-entry MLAB queue:
+//   - Back-to-back 32-bit/sub-word stores to the same aligned 64-bit QWORD
+//     (in_addr[20:3] == wc_qaddr) merge in place into {wc_d0, wc_d1, wc_be0, wc_be1}.
+//   - On an idle clk_sys (!in_push) or a store to a different QWORD (!wc_same),
+//     wc_* drains into the 8-entry queue (provided !wq_full) in the same clock
+//     that the new store loads wc_*, sustaining 1 store/clk_sys throughput.
+//   - Coherency: kept read line vl_valid is invalidated immediately on in_push
+//     (before wc_* even enters wq), and CPU read misses wait on (!wq_empty || wc_valid)
+//     until all older stores have drained to DDR3.
+reg         wc_valid = 0;
+reg  [20:3] wc_qaddr = 0;
+reg  [31:0] wc_d0 = 0, wc_d1 = 0;
+reg   [3:0] wc_be0 = 0, wc_be1 = 0;
+
+// a beat write waits out the cycle a direct push takes the input, or if a
+// QWORD flush needs a queue slot and the queue is currently full
+wire [20:2] in_addr      = wp_valid ? wp_addr : addr;
+wire [31:0] in_data      = wp_valid ? wp_data : wdata;
+wire  [3:0] in_be        = wp_valid ? wp_be   : be;
+wire        wc_same      = wc_valid && (in_addr[20:3] == wc_qaddr);
+wire        wq_push_bus  = !reset && !wp_valid && req && we && !c_busy && !ack &&
+                           (!wq_full || wc_same || !wc_valid);
+wire        in_push      = wp_valid || wq_push_bus;
+wire        wq_push      = wc_valid && !wq_full && (in_push ? !wc_same : 1'b1);
+wire [89:0] wq_push_data = {wc_qaddr, wc_d0, wc_d1, wc_be0, wc_be1};
 `ifdef VERILATOR
-reg [54:0] wq_mem_model [0:7];
+reg [89:0] wq_mem_model [0:7];
 integer wq_model_i;
-initial for (wq_model_i = 0; wq_model_i < 8; wq_model_i = wq_model_i + 1) wq_mem_model[wq_model_i] = 55'd0;
+initial for (wq_model_i = 0; wq_model_i < 8; wq_model_i = wq_model_i + 1) wq_mem_model[wq_model_i] = 90'd0;
 always @(posedge clk_sys) if (wq_push) wq_mem_model[wq_wp[2:0]] <= wq_push_data;
 assign wq_q = wq_mem_model[wq_rp[2:0]];
 `else
 altdpram #(
-	.width(55), .widthad(3), .numwords(8),
+	.width(90), .widthad(3), .numwords(8),
 	.intended_device_family("Cyclone V"), .ram_block_type("MLAB"),
 	.indata_aclr("OFF"), .wraddress_aclr("OFF"), .wrcontrol_aclr("OFF"),
 	.indata_reg("INCLOCK"), .wraddress_reg("INCLOCK"),
@@ -178,9 +205,9 @@ end
 always @(posedge clk_sys) wq_rp_sys <= wq_rp_handoff;
 assign wq_full  = (wq_wp[2:0] == wq_rp_sys[2:0]) && (wq_wp[3] != wq_rp_sys[3]);
 assign wq_empty = (wq_wp == wq_rp_sys);
-// two free slots: one for a push already decided, one for this decision
+// three free slots: one for wc_*, one for a push already decided, one for this decision
 wire  [3:0] wq_used = wq_wp - wq_rp_sys;
-assign wq_room  = (wq_used <= 4'd6);
+assign wq_room  = (wq_used <= 4'd5);
 
 // The clk_sys copy of the kept line (vl_*).  Loaded from the clk_ram line
 // when a read completes: the engine set line and r_done_t on the same
@@ -190,14 +217,43 @@ assign wq_room  = (wq_used <= 4'd6);
 // as it enters the queue; vl_ok also masks a direct push in its push cycle,
 // so a read right behind a store never sees the old data.
 reg         vl_valid = 0;
-wire [20:4] wq_push_tag = wp_valid ? wp_addr[20:4] : addr[20:4];
+wire [20:4] in_tag = in_addr[20:4];
 assign vl_ok = vl_valid && !(wp_valid && wp_addr[20:4] == vl_tag);
 
 always @(posedge clk_sys) begin
 	ack <= 0;
 	if (wq_push) wq_wp <= wq_wp + 4'd1;
 	if (wq_push_bus) ack <= 1;
-	if (wq_push && wq_push_tag == vl_tag) vl_valid <= 0;
+	if (in_push && in_tag == vl_tag) vl_valid <= 0;
+
+	if (in_push) begin
+		if (wc_same) begin
+			if (!in_addr[2]) begin
+				if (in_be[3]) wc_d0[31:24] <= in_data[31:24];
+				if (in_be[2]) wc_d0[23:16] <= in_data[23:16];
+				if (in_be[1]) wc_d0[15:8]  <= in_data[15:8];
+				if (in_be[0]) wc_d0[7:0]   <= in_data[7:0];
+				wc_be0 <= wc_be0 | in_be;
+			end else begin
+				if (in_be[3]) wc_d1[31:24] <= in_data[31:24];
+				if (in_be[2]) wc_d1[23:16] <= in_data[23:16];
+				if (in_be[1]) wc_d1[15:8]  <= in_data[15:8];
+				if (in_be[0]) wc_d1[7:0]   <= in_data[7:0];
+				wc_be1 <= wc_be1 | in_be;
+			end
+		end else begin
+			// !wc_valid or wq_push flushed the previous wc_* this clock
+			wc_valid <= 1'b1;
+			wc_qaddr <= in_addr[20:3];
+			wc_d0    <= in_data;
+			wc_d1    <= in_data;
+			wc_be0   <= in_addr[2] ? 4'b0000 : in_be;
+			wc_be1   <= in_addr[2] ? in_be   : 4'b0000;
+		end
+	end else if (wq_push) begin
+		wc_valid <= 1'b0;
+	end
+
 	if (reset) begin
 		c_busy <= 0;
 		c_done_seen <= r_done_t;
@@ -205,7 +261,7 @@ always @(posedge clk_sys) begin
 	end
 	else begin
 		if (!c_busy) c_done_seen <= r_done_t;
-		if (req && !we && !c_busy && !ack && wq_empty) begin
+		if (req && !we && !c_busy && !ack && !wc_valid && wq_empty) begin
 			c_addr  <= addr;
 			c_req_t <= ~c_req_t;
 			c_busy  <= 1;
@@ -217,7 +273,7 @@ always @(posedge clk_sys) begin
 			rdata  <= r_rdata;
 			vl_data  <= line;
 			vl_tag   <= c_addr[20:4];
-			vl_valid <= !(wq_push && wq_push_tag == c_addr[20:4]);
+			vl_valid <= !(in_push && in_tag == c_addr[20:4]);
 		end
 	end
 end
@@ -345,10 +401,10 @@ reg  [7:0] e_beats = 0;             // beats left in the burst
 reg        e_turn = 0;              // 1: the CPU goes next when both wait
 reg        e_beat = 0;              // CPU line fill: second beat
 reg  [1:0] e_want = 0;
-reg  [2:0] e_wcnt = 0;              // queued writes taken in this CPU turn
-reg [20:2] h_addr;                  // the queued write in flight
-reg [31:0] h_wdata;
-reg  [3:0] h_be;
+reg  [2:0] e_wcnt = 0;              // queued QWORD writes taken in this CPU turn
+reg [20:3] h_qaddr;                 // the queued 64-bit QWORD write in flight
+reg [31:0] h_d0, h_d1;
+reg  [3:0] h_be0, h_be1;
 
 wire cpu_pend = (c_req_t != r_req_seen);
 
@@ -394,17 +450,19 @@ always @(posedge clk_ram) begin
 			f_base    <= 0;
 		end
 		else if (wq_pend_n && (e_turn || !f_want)) begin
-			// a queued write; the CPU keeps its turn for up to eight of them
+			// a queued 64-bit QWORD write; the CPU keeps its turn for up to eight of them
 			e_wcnt         <= e_wcnt + 3'd1;
 			if (e_wcnt == 3'd7) e_turn <= 0;
-			h_addr         <= wq_q[54:36];
-			h_wdata        <= wq_q[35:4];
-			h_be           <= wq_q[3:0];
-			DDRAM_ADDR     <= VRAM_BASE + {10'd0, wq_q[54:37]};
+			h_qaddr        <= wq_q[89:72];
+			h_d0           <= wq_q[71:40];
+			h_d1           <= wq_q[39:8];
+			h_be0          <= wq_q[7:4];
+			h_be1          <= wq_q[3:0];
+			DDRAM_ADDR     <= VRAM_BASE + {10'd0, wq_q[89:72]};
 			DDRAM_BURSTCNT <= 8'd1;
-			DDRAM_DIN      <= {2{bswap(wq_q[35:4])}};
-			DDRAM_BE       <= wq_q[36] ? {wq_q[0], wq_q[1], wq_q[2], wq_q[3], 4'b0000}
-			                           : {4'b0000, wq_q[0], wq_q[1], wq_q[2], wq_q[3]};
+			DDRAM_DIN      <= {bswap(wq_q[39:8]), bswap(wq_q[71:40])};
+			DDRAM_BE       <= {wq_q[0], wq_q[1], wq_q[2], wq_q[3],
+			                   wq_q[4], wq_q[5], wq_q[6], wq_q[7]};
 			DDRAM_WE       <= 1;
 			e_state        <= E_CPU_WR;
 		end
@@ -444,34 +502,27 @@ always @(posedge clk_ram) begin
 		end
 	end
 	E_CPU_WR: if (!DDRAM_BUSY) begin
-		// DDR3 has it: update the kept line, free the slot
-		if (line_valid && line_tag == h_addr[20:4]) begin
-			case (h_addr[3:2])
-			2'd0: begin
-				if (h_be[3]) line[127:120] <= h_wdata[31:24];
-				if (h_be[2]) line[119:112] <= h_wdata[23:16];
-				if (h_be[1]) line[111:104] <= h_wdata[15:8];
-				if (h_be[0]) line[103:96]  <= h_wdata[7:0];
+		// DDR3 has it: update both halves of the kept line, free the slot
+		if (line_valid && line_tag == h_qaddr[20:4]) begin
+			if (!h_qaddr[3]) begin
+				if (h_be0[3]) line[127:120] <= h_d0[31:24];
+				if (h_be0[2]) line[119:112] <= h_d0[23:16];
+				if (h_be0[1]) line[111:104] <= h_d0[15:8];
+				if (h_be0[0]) line[103:96]  <= h_d0[7:0];
+				if (h_be1[3]) line[95:88]   <= h_d1[31:24];
+				if (h_be1[2]) line[87:80]   <= h_d1[23:16];
+				if (h_be1[1]) line[79:72]   <= h_d1[15:8];
+				if (h_be1[0]) line[71:64]   <= h_d1[7:0];
+			end else begin
+				if (h_be0[3]) line[63:56] <= h_d0[31:24];
+				if (h_be0[2]) line[55:48] <= h_d0[23:16];
+				if (h_be0[1]) line[47:40] <= h_d0[15:8];
+				if (h_be0[0]) line[39:32] <= h_d0[7:0];
+				if (h_be1[3]) line[31:24] <= h_d1[31:24];
+				if (h_be1[2]) line[23:16] <= h_d1[23:16];
+				if (h_be1[1]) line[15:8]  <= h_d1[15:8];
+				if (h_be1[0]) line[7:0]   <= h_d1[7:0];
 			end
-			2'd1: begin
-				if (h_be[3]) line[95:88] <= h_wdata[31:24];
-				if (h_be[2]) line[87:80] <= h_wdata[23:16];
-				if (h_be[1]) line[79:72] <= h_wdata[15:8];
-				if (h_be[0]) line[71:64] <= h_wdata[7:0];
-			end
-			2'd2: begin
-				if (h_be[3]) line[63:56] <= h_wdata[31:24];
-				if (h_be[2]) line[55:48] <= h_wdata[23:16];
-				if (h_be[1]) line[47:40] <= h_wdata[15:8];
-				if (h_be[0]) line[39:32] <= h_wdata[7:0];
-			end
-			default: begin
-				if (h_be[3]) line[31:24] <= h_wdata[31:24];
-				if (h_be[2]) line[23:16] <= h_wdata[23:16];
-				if (h_be[1]) line[15:8]  <= h_wdata[15:8];
-				if (h_be[0]) line[7:0]   <= h_wdata[7:0];
-			end
-			endcase
 		end
 		wq_rp   <= wq_rp + 4'd1;
 		e_state <= E_IDLE;
