@@ -79,6 +79,7 @@ module dsp56k_core (
     input             start_direct,   // run_start without the bootstrap (NeXT mode 0 / 2)
     input       [1:0] start_mode,
     input             mem_en,         // external RAM present (NeXT SCR2 DSP_MEM_EN)
+    input             dsp_ram96,      // 0: 8K words (24 KB), 1: 32K words (96 KB NeXT expansion)
     input             irqb,           // IRQB request, one clock (NeXT DMA block end)
 
     // X peripheral port (X:$FFC0-$FFFF) and Y peripheral port (Y:$FFC0-$FFFF)
@@ -202,10 +203,10 @@ module dsp56k_core (
         .we_b(pint_we_b), .addr_b(pint_addr_b), .d_b(pint_d_b), .q_b(pint_q_b));
 
     reg         ext_we_a, ext_we_b;
-    reg  [12:0] ext_addr_a, ext_addr_b;
+    reg  [14:0] ext_addr_a, ext_addr_b;
     reg  [23:0] ext_d_a, ext_d_b;
     wire [23:0] ext_q_a, ext_q_b;
-    dsp_ram_tdp #(.AW(13), .DW(24)) u_ext (
+    dsp_ram_tdp #(.AW(15), .DW(24)) u_ext (
         .clk(clk),
         .we_a(ext_we_a && mem_en), .addr_a(ext_addr_a), .d_a(ext_d_a), .q_a(ext_q_a),
         .we_b(ext_we_b && mem_en), .addr_b(ext_addr_b), .d_b(ext_d_b), .q_b(ext_q_b));
@@ -576,10 +577,21 @@ module dsp56k_core (
         if (spc == 2'd2) region = (ad[15:9] == 7'h00) ? RG_PINT : RG_EXT;
         else region = xy_region(ad, we, dev);
     endfunction
-    // NeXT: 8K words; X/Y alias P unless A15, then Y low half, X high half
-    function automatic [12:0] ext_addr(input [1:0] spc, input [15:0] ad);
-        if (spc != 2'd2 && ad[15]) ext_addr = {spc == 2'd0, ad[11:0]};
-        else ext_addr = ad[12:0];
+    // NeXT external DSP SRAM address mapping (HS 11, Previous dsp.c):
+    //   - 24 KB (8K x 24, ram96 = 0): P/X/Y alias across $0000..$1FFF unless
+    //     A15 = 1 on X/Y, which splits Y ($8000..$8FFF) into the low 4K half
+    //     and X ($8000..$8FFF) into the high 4K half.
+    //   - 96 KB (32K x 24, ram96 = 1): P/X/Y span $0000..$7FFF unless A15 = 1
+    //     on X/Y, which splits Y ($8000..$BFFF) into the low 16K half and X
+    //     ($8000..$BFFF) into the high 16K half.
+    function automatic [14:0] ext_addr(input [1:0] spc, input [15:0] ad, input ram96);
+        if (ram96) begin
+            if (spc != 2'd2 && ad[15]) ext_addr = {spc == 2'd0, ad[13:0]};
+            else ext_addr = ad[14:0];
+        end else begin
+            if (spc != 2'd2 && ad[15]) ext_addr = {2'b00, spc == 2'd0, ad[11:0]};
+            else ext_addr = {2'b00, ad[12:0]};
+        end
     endfunction
 
     // full addresses (registered for a delayed issue, cycle count) and the
@@ -1463,8 +1475,8 @@ module dsp56k_core (
     always @* begin
         pint_we_a = 1'b0; pint_addr_a = 9'd0; pint_d_a = 24'd0;
         pint_we_b = 1'b0; pint_addr_b = 9'd0; pint_d_b = 24'd0;
-        ext_we_a = 1'b0; ext_addr_a = 13'd0; ext_d_a = 24'd0;
-        ext_we_b = 1'b0; ext_addr_b = 13'd0; ext_d_b = 24'd0;
+        ext_we_a = 1'b0; ext_addr_a = 15'd0; ext_d_a = 24'd0;
+        ext_we_b = 1'b0; ext_addr_b = 15'd0; ext_d_b = 24'd0;
         xint_we = 1'b0; xint_addr = 8'd0; xint_d = 24'd0;
         yint_we = 1'b0; yint_addr = 8'd0; yint_d = 24'd0;
         xrom_en = 1'b0; xrom_addr = 8'd0; yrom_en = 1'b0; yrom_addr = 8'd0;
@@ -1473,9 +1485,9 @@ module dsp56k_core (
 
         if (fetch_now) begin
             pint_addr_a = fetch_pc[8:0];
-            ext_addr_a  = fetch_pc[12:0];
+            ext_addr_a  = dsp_ram96 ? fetch_pc[14:0]  : {2'b00, fetch_pc[12:0]};
             pint_addr_b = fetch_pc1[8:0];
-            ext_addr_b  = fetch_pc1[12:0];
+            ext_addr_b  = dsp_ram96 ? fetch_pc1[14:0] : {2'b00, fetch_pc1[12:0]};
         end else begin
             if (vec_rd) pint_addr_b = vec_ad[8:0];
             if (do1) begin
@@ -1487,8 +1499,8 @@ module dsp56k_core (
                     RG_PER: if (p_a1_sp == 2'd1) begin pery_addr = p_a1_ad[5:0]; pery_rd = !p_a1_we; pery_wr = p_a1_we; pery_wdata = p_a1_wd; end
                             else begin perx_addr = p_a1_ad[5:0]; perx_rd = !p_a1_we; perx_wr = p_a1_we; perx_wdata = p_a1_wd; end
                     RG_PINT: begin pint_addr_a = p_a1_ad[8:0]; pint_we_a = p_a1_we; pint_d_a = p_a1_wd; end
-                    RG_EXT: if (p_a1_sp == 2'd1) begin ext_addr_b = ext_addr(2'd1, p_a1_ad); ext_we_b = p_a1_we; ext_d_b = p_a1_wd; end
-                            else begin ext_addr_a = ext_addr(p_a1_sp, p_a1_ad); ext_we_a = p_a1_we; ext_d_a = p_a1_wd; end
+                    RG_EXT: if (p_a1_sp == 2'd1) begin ext_addr_b = ext_addr(2'd1, p_a1_ad, dsp_ram96); ext_we_b = p_a1_we; ext_d_b = p_a1_wd; end
+                            else begin ext_addr_a = ext_addr(p_a1_sp, p_a1_ad, dsp_ram96); ext_we_a = p_a1_we; ext_d_a = p_a1_wd; end
                     default: ;
                 endcase
             end
@@ -1497,7 +1509,7 @@ module dsp56k_core (
                     RG_INT: begin yint_addr = p_a2_ad[7:0]; yint_we = p_a2_we; yint_d = p_a2_wd; end
                     RG_ROM: begin yrom_en = 1'b1; yrom_addr = p_a2_ad[7:0]; end
                     RG_PER: begin pery_addr = p_a2_ad[5:0]; pery_rd = !p_a2_we; pery_wr = p_a2_we; pery_wdata = p_a2_wd; end
-                    RG_EXT: begin ext_addr_b = ext_addr(2'd1, p_a2_ad); ext_we_b = p_a2_we; ext_d_b = p_a2_wd; end
+                    RG_EXT: begin ext_addr_b = ext_addr(2'd1, p_a2_ad, dsp_ram96); ext_we_b = p_a2_we; ext_d_b = p_a2_wd; end
                     default: ;
                 endcase
             end
@@ -1508,8 +1520,8 @@ module dsp56k_core (
                     RG_PER: if (aw_sp_q == 2'd1) begin pery_addr = aw_ad_q[5:0]; pery_wr = 1'b1; pery_wdata = aw_wd; end
                             else begin perx_addr = aw_ad_q[5:0]; perx_wr = 1'b1; perx_wdata = aw_wd; end
                     RG_PINT: begin pint_addr_a = aw_ad_q[8:0]; pint_we_a = 1'b1; pint_d_a = aw_wd; end
-                    RG_EXT: if (aw_sp_q == 2'd1) begin ext_addr_b = ext_addr(2'd1, aw_ad_q); ext_we_b = 1'b1; ext_d_b = aw_wd; end
-                            else begin ext_addr_a = ext_addr(aw_sp_q, aw_ad_q); ext_we_a = 1'b1; ext_d_a = aw_wd; end
+                    RG_EXT: if (aw_sp_q == 2'd1) begin ext_addr_b = ext_addr(2'd1, aw_ad_q, dsp_ram96); ext_we_b = 1'b1; ext_d_b = aw_wd; end
+                            else begin ext_addr_a = ext_addr(aw_sp_q, aw_ad_q, dsp_ram96); ext_we_a = 1'b1; ext_d_a = aw_wd; end
                     default: ;
                 endcase
             end
