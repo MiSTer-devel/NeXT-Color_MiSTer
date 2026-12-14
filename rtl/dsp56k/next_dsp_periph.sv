@@ -56,7 +56,9 @@
 //     (dsp_core_setPortCDataRegister -> DSP_HandleTXD).
 //   - The SSI is left in place; the NeXT-Color top ties its slot link off.
 
-module next_dsp_periph (
+module next_dsp_periph #(
+    parameter ENABLE_SSI = 0           // 0: NeXT (no SSI crossbar); 1: full Falcon SSI/SCI
+) (
     input             clk,
     input             rst,             // DSP reset (dsp_core_reset)
 
@@ -170,13 +172,13 @@ module next_dsp_periph (
     assign int_host_rcv = hsr[0];
     assign int_host_trx = hsr[1];
     assign int_host_cmd = hsr[2];
-    assign int_ssi_rcv  = st_srcv;
-    assign int_ssi_trx  = st_strx;
+    assign int_ssi_rcv  = ENABLE_SSI ? st_srcv : 1'b0;
+    assign int_ssi_trx  = ENABLE_SSI ? st_strx : 1'b0;
     assign msk_host_rcv = hcr[0];
     assign msk_host_trx = hcr[1];
     assign msk_host_cmd = hcr[2];
-    assign msk_ssi_rcv  = crb[15];
-    assign msk_ssi_trx  = crb[14];
+    assign msk_ssi_rcv  = ENABLE_SSI ? crb[15] : 1'b0;
+    assign msk_ssi_trx  = ENABLE_SSI ? crb[14] : 1'b0;
     assign ipr_out      = ipr;
     assign hc_vector    = cvr[4:0];
 
@@ -217,7 +219,7 @@ module next_dsp_periph (
     // SC2 for this slot clears the frame wait in network mode
     wire       tx_wait_now = wait_tx && !(crb_mode && ssi_frame);
     wire       tx_go       = crb_te && !tx_wait_now;
-    assign ssi_tx_data = tx_go ? tx_shift[15:0] : 16'd0;
+    assign ssi_tx_data = (ENABLE_SSI && tx_go) ? tx_shift[15:0] : 16'd0;
 
     // received value conversion (dsp_core_ssi_Receive_SC0)
     function automatic [24:0] rx_conv(input [23:0] v, input [1:0] w, input sh);
@@ -237,11 +239,18 @@ module next_dsp_periph (
     // backing store for plain peripheral locations (X and Y, 64 each)
     // ------------------------------------------------------------------
     function automatic x_special(input [5:0] a);
-        case (a)
-            6'h23, 6'h25, 6'h28, 6'h29, 6'h2b, 6'h2c, 6'h2d, 6'h2e, 6'h2f,
-            6'h30, 6'h31, 6'h32, 6'h3e, 6'h3f: x_special = 1'b1;
-            default: x_special = 1'b0;
-        endcase
+        if (ENABLE_SSI) begin
+            case (a)
+                6'h23, 6'h25, 6'h28, 6'h29, 6'h2b, 6'h2c, 6'h2d, 6'h2e, 6'h2f,
+                6'h30, 6'h31, 6'h32, 6'h3e, 6'h3f: x_special = 1'b1;
+                default: x_special = 1'b0;
+            endcase
+        end else begin
+            case (a)
+                6'h23, 6'h25, 6'h28, 6'h29, 6'h2b, 6'h2e, 6'h31, 6'h3e, 6'h3f: x_special = 1'b1;
+                default: x_special = 1'b0;
+            endcase
+        end
     endfunction
 
     wire        pst_we_a = perx_wr && !x_special(perx_addr);
@@ -410,39 +419,41 @@ module next_dsp_periph (
         end
 
         // ---------------- SSI slot (crossbar) ----------------
-        if (ssi_slot_stb && ssi_tx_en) begin
-            // SC2 (transmit frame sync)
-            if (crb_mode) begin
-                if (ssi_frame) begin v_ssisr[2] = 1'b1; v_wait_tx = 1'b0; end
-                else v_ssisr[2] = 1'b0;
-            end else
-                v_ssisr[2] = 1'b1;
-            // SCK
-            if (crb_te && !v_wait_tx) begin
-                v_tval = tx_shift;
-                v_strx = 1'b1;
-            end else
-                v_tval = 25'd0;
-            v_ssisr[6] = 1'b1;
-            // crossbar handshake record consumed the word
-            v_txvalid = 1'b0;
-        end
-        if (ssi_slot_stb && ssi_rx_en) begin
-            v_rval = {{8{ssi_rx_data[15]}}, ssi_rx_data};
-            // SC1 (receive frame sync)
-            if (crb_mode) begin
-                if (ssi_rx_frame) begin v_ssisr[3] = 1'b1; v_wait_rx = 1'b0; end
-                else v_ssisr[3] = 1'b0;
-            end else
-                v_ssisr[3] = 1'b1;
-            // SC0
-            t25 = rx_conv(v_rval, wl_sel, crb_shfd);
-            if (crb_re && !v_wait_rx) begin
-                v_rx = t25[23:0];
-                v_srcv = 1'b1;
-            end else
-                v_rx = 24'd0;
-            v_ssisr[7] = 1'b1;
+        if (ENABLE_SSI) begin
+            if (ssi_slot_stb && ssi_tx_en) begin
+                // SC2 (transmit frame sync)
+                if (crb_mode) begin
+                    if (ssi_frame) begin v_ssisr[2] = 1'b1; v_wait_tx = 1'b0; end
+                    else v_ssisr[2] = 1'b0;
+                end else
+                    v_ssisr[2] = 1'b1;
+                // SCK
+                if (crb_te && !v_wait_tx) begin
+                    v_tval = tx_shift;
+                    v_strx = 1'b1;
+                end else
+                    v_tval = 25'd0;
+                v_ssisr[6] = 1'b1;
+                // crossbar handshake record consumed the word
+                v_txvalid = 1'b0;
+            end
+            if (ssi_slot_stb && ssi_rx_en) begin
+                v_rval = {{8{ssi_rx_data[15]}}, ssi_rx_data};
+                // SC1 (receive frame sync)
+                if (crb_mode) begin
+                    if (ssi_rx_frame) begin v_ssisr[3] = 1'b1; v_wait_rx = 1'b0; end
+                    else v_ssisr[3] = 1'b0;
+                end else
+                    v_ssisr[3] = 1'b1;
+                // SC0
+                t25 = rx_conv(v_rval, wl_sel, crb_shfd);
+                if (crb_re && !v_wait_rx) begin
+                    v_rx = t25[23:0];
+                    v_srcv = 1'b1;
+                end else
+                    v_rx = 24'd0;
+                v_ssisr[7] = 1'b1;
+            end
         end
 
         // ---------------- host command accepted by the core ----------------
@@ -465,17 +476,17 @@ module next_dsp_periph (
                     upd_trdy;
                     host2dsp;
                 end
-                6'h2c: rdv = v_cra;
-                6'h2d: rdv = v_crb;
-                6'h2e: rdv = {16'd0, v_ssisr};
-                6'h2f: begin                           // RX: dsp_core_ssi_readRX
+                6'h2c: if (ENABLE_SSI) rdv = v_cra;
+                6'h2d: if (ENABLE_SSI) rdv = v_crb;
+                6'h2e: rdv = ENABLE_SSI ? {16'd0, v_ssisr} : 24'h000040;
+                6'h2f: if (ENABLE_SSI) begin           // RX: dsp_core_ssi_readRX
                     rdv = v_rx;
                     v_ssisr[7] = 1'b0;
                     v_srcv = 1'b0;
                 end
-                6'h30: rdv = v_scr;
-                6'h31: rdv = v_ssr;
-                6'h32: rdv = v_sccr;
+                6'h30: if (ENABLE_SSI) rdv = v_scr;
+                6'h31: rdv = ENABLE_SSI ? v_ssr : 24'h000003;
+                6'h32: if (ENABLE_SSI) rdv = v_sccr;
                 6'h3e: rdv = v_bcr;
                 6'h3f: rdv = v_ipr;
                 default: ;
@@ -495,17 +506,17 @@ module next_dsp_periph (
                     v_isr[4:3] = perx_wdata[4:3];
                 end
                 6'h29: ;                               // HSR: read only
-                6'h2c: v_cra = perx_wdata;
-                6'h2d: begin
+                6'h2c: if (ENABLE_SSI) v_cra = perx_wdata;
+                6'h2d: if (ENABLE_SSI) begin
                     if (!v_crb[12] && perx_wdata[12]) v_wait_tx = 1'b1;
                     if (!v_crb[13] && perx_wdata[13]) v_wait_rx = 1'b1;
                     v_crb = perx_wdata;
                 end
-                6'h2e: begin                           // TSR: dsp_core_ssi_writeTSR
+                6'h2e: if (ENABLE_SSI) begin           // TSR: dsp_core_ssi_writeTSR
                     v_ssisr[6] = 1'b0;
                     v_strx = 1'b0;
                 end
-                6'h2f: begin                           // TX: dsp_core_ssi_writeTX
+                6'h2f: if (ENABLE_SSI) begin           // TX: dsp_core_ssi_writeTX
                     v_ssisr[6] = 1'b0;
                     v_strx = 1'b0;
                     v_tx = perx_wdata;
@@ -518,23 +529,25 @@ module next_dsp_periph (
                 6'h25: begin                           // dsp_core_setPortCDataRegister
                     v_pcd = perx_wdata;
                     if (v_pcc[1] && v_pcddr[1]) v_txd = !perx_wdata[1];   // DSP_HandleTXD
-                    if (v_pcddr[4] && perx_wdata[4]) begin
-                        v_wait_rx = 1'b0;
-                        v_hsplay = 1'b1;               // SC1 -> Crossbar_DmaPlayInHandShakeMode
-                    end
-                    if (v_pcddr[5]) begin
-                        if (perx_wdata[5]) begin
-                            v_hs_frame = 1'b1;
-                            v_wait_tx = 1'b0;
-                        end else begin
-                            v_hs_frame = 1'b0;
-                            v_txvalid = 1'b0;          // SC2(0) to the crossbar
+                    if (ENABLE_SSI) begin
+                        if (v_pcddr[4] && perx_wdata[4]) begin
+                            v_wait_rx = 1'b0;
+                            v_hsplay = 1'b1;           // SC1 -> Crossbar_DmaPlayInHandShakeMode
+                        end
+                        if (v_pcddr[5]) begin
+                            if (perx_wdata[5]) begin
+                                v_hs_frame = 1'b1;
+                                v_wait_tx = 1'b0;
+                            end else begin
+                                v_hs_frame = 1'b0;
+                                v_txvalid = 1'b0;      // SC2(0) to the crossbar
+                            end
                         end
                     end
                 end
-                6'h30: v_scr = perx_wdata;
-                6'h31: v_ssr = perx_wdata;
-                6'h32: v_sccr = perx_wdata;
+                6'h30: if (ENABLE_SSI) v_scr = perx_wdata;
+                6'h31: if (ENABLE_SSI) v_ssr = perx_wdata;
+                6'h32: if (ENABLE_SSI) v_sccr = perx_wdata;
                 default: ;                             // backing store
             endcase
         end
@@ -584,12 +597,20 @@ module next_dsp_periph (
         run_direct <= v_run_direct; started <= v_started; dma_tx <= v_dma_tx;
         init_pulse <= v_init; txd_low <= v_txd; pcc <= v_pcc;
         boot_we <= v_boot_we; boot_addr <= v_boot_addr; boot_data <= v_boot_data;
-        cra <= v_cra; crb <= v_crb; ssi_tx <= v_tx; ssi_rx <= v_rx; ssisr <= v_ssisr;
-        ssi_tval <= v_tval; ssi_rval <= v_rval; wait_tx <= v_wait_tx; wait_rx <= v_wait_rx;
-        hs_frame <= v_hs_frame; st_srcv <= v_srcv; st_strx <= v_strx;
-        ssi_tx_valid <= v_txvalid; ssi_hs_play_req <= v_hsplay;
+        if (ENABLE_SSI) begin
+            cra <= v_cra; crb <= v_crb; ssi_tx <= v_tx; ssi_rx <= v_rx; ssisr <= v_ssisr;
+            ssi_tval <= v_tval; ssi_rval <= v_rval; wait_tx <= v_wait_tx; wait_rx <= v_wait_rx;
+            hs_frame <= v_hs_frame; st_srcv <= v_srcv; st_strx <= v_strx;
+            ssi_tx_valid <= v_txvalid; ssi_hs_play_req <= v_hsplay;
+            scr <= v_scr; ssr <= v_ssr; sccr <= v_sccr;
+        end else begin
+            cra <= 24'd0; crb <= 24'd0; ssi_tx <= 24'd0; ssi_rx <= 24'd0; ssisr <= 8'h40;
+            ssi_tval <= 25'd0; ssi_rval <= 24'd0; wait_tx <= 1'b1; wait_rx <= 1'b1;
+            hs_frame <= 1'b0; st_srcv <= 1'b0; st_strx <= 1'b0;
+            ssi_tx_valid <= 1'b0; ssi_hs_play_req <= 1'b0;
+            scr <= 24'd0; ssr <= 24'd0; sccr <= 24'd0;
+        end
         ipr <= v_ipr; bcr <= v_bcr; pcddr <= v_pcddr; pcd <= v_pcd;
-        scr <= v_scr; ssr <= v_ssr; sccr <= v_sccr;
 
         rx_spec_q <= rspec;
         rx_val_q  <= rdv;

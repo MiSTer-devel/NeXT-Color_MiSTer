@@ -171,3 +171,61 @@ module dsp56k_stk (
         end
     endgenerate
 endmodule
+
+// 8 x 16 LUT RAM (Cyclone V MLAB): synchronous write, asynchronous read.
+module dsp_lutram8 (
+    input             clk,
+    input             we,
+    input       [2:0] wa,
+    input      [15:0] d,
+    input       [2:0] ra,
+    output     [15:0] q
+);
+    (* ramstyle = "MLAB, no_rw_check" *) reg [15:0] mem [0:7];
+
+`ifdef VERILATOR
+    integer i;
+    initial begin
+        for (i = 0; i < 8; i = i + 1) mem[i] = 16'd0;
+    end
+`endif
+
+    always @(posedge clk) begin
+        if (we) mem[wa] <= d;
+    end
+    assign q = mem[ra];
+endmodule
+
+// 1-write, NP-read 8 x 16 AGU register file (R, N, or M) in MLAB LUT RAM,
+// with an 8-bit written mask so reset returns RST_VAL without clearing RAM.
+module dsp56k_agu_rf #(
+    parameter        NP      = 2,
+    parameter [15:0] RST_VAL = 16'h0000
+) (
+    input               clk,
+    input               rst,
+    input               we,
+    input       [2:0]   wa,
+    input      [15:0]   wd,
+    input  [NP*3-1:0]   ra,
+    output [NP*16-1:0]  q
+);
+    reg [7:0] init_m;
+
+    always @(posedge clk) begin
+        if (rst) init_m <= 8'd0;
+        else if (we) init_m[wa] <= 1'b1;
+    end
+
+    wire we_g = we && !rst;
+
+    genvar p;
+    generate
+        for (p = 0; p < NP; p = p + 1) begin : g_port
+            wire [2:0]  a = ra[3*p+2:3*p];
+            wire [15:0] mq;
+            dsp_lutram8 u_ram (.clk(clk), .we(we_g), .wa(wa), .d(wd), .ra(a), .q(mq));
+            assign q[16*p+15:16*p] = init_m[a] ? mq : RST_VAL;
+        end
+    endgenerate
+endmodule
