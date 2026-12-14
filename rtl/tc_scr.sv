@@ -55,6 +55,15 @@ module tc_scr
 	input      [95:0] boot_cmd,
 	input             power_key,
 	output            int_power,      // -> interrupt status bit 2
+	// persistent NVRAM port
+	input             nv_present,
+	input             nv_load_start,
+	input             nv_load_done,
+	input             nv_wr,
+	input       [5:0] nv_addr,
+	input       [7:0] nv_wdata,
+	output      [7:0] nv_rdata,
+	output            nv_dirty,
 
 	output            led,
 	output            timer_ipl7,
@@ -111,6 +120,14 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) rtc
 	.boot_cmd(boot_cmd),
 	.power_key(power_key),
 	.power_int(int_power),
+	.nv_present(nv_present),
+	.nv_load_start(nv_load_start),
+	.nv_load_done(nv_load_done),
+	.nv_wr(nv_wr),
+	.nv_addr(nv_addr),
+	.nv_wdata(nv_wdata),
+	.nv_rdata(nv_rdata),
+	.nv_dirty(nv_dirty),
 	.dbg_last_reg()
 );
 

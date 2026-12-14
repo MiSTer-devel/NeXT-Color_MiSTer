@@ -47,14 +47,20 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut (
 	.clk(clk), .reset(reset), .config_reset(config_reset),
 	.rtc_ce(ce), .rtc_clk(sclk), .rtc_din(din), .rtc_dout(dout), .rtc_drive(drive),
 	.timestamp(ts), .ram_cfg(ram_cfg), .pot_on(pot_on), .boot_cmd(boot_cmd),
-	.power_key(power_key), .power_int(pint), .dbg_last_reg(dbg)
+	.power_key(power_key), .power_int(pint),
+	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
+	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
+	.dbg_last_reg(dbg)
 );
 
 tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut2 (
 	.clk(clk), .reset(reset), .config_reset(1'b0),
 	.rtc_ce(ce), .rtc_clk(sclk), .rtc_din(din), .rtc_dout(dout2), .rtc_drive(drive2),
 	.timestamp(ts2), .ram_cfg(2'd0), .pot_on(1'b0), .boot_cmd(96'd0),
-	.power_key(1'b0), .power_int(pint2), .dbg_last_reg(dbg2)
+	.power_key(1'b0), .power_int(pint2),
+	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
+	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
+	.dbg_last_reg(dbg2)
 );
 
 reg  which = 1'b0;                     // 0 = read back dut, 1 = dut2
