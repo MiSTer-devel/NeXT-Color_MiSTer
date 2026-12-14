@@ -169,6 +169,8 @@ set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scc:scc"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scr:scr"
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scr:scr"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
 
 #set_global_assignment -name VERILOG_MACRO "MISTER_FB=1"
 
