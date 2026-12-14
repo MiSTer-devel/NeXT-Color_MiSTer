@@ -347,6 +347,21 @@ logic [31:0] m_cw;               // the fill's first long word (the one fetched)
 logic  [3:0] m_got;              // ... the long words of it that arrived
 logic        m_vclr;             // the fill's victim line is still to be invalidated
 logic        m_rrinc;            // ... the set was full: the replacement counter moves
+
+// Declared ahead of c_dwe and g_way for IEEE 1800-2023 6.5 declaration-before-use
+// compliance (enforced as an error by Verilator 5.055+).
+typedef enum logic [2:0] {
+	S_RUN,     // pipelined fetch
+	S_WALK,    // waiting for the DMU's table walk
+	S_FILL,    // line fill burst
+	S_CI,      // cache-inhibited long word stream
+	S_HALT     // a fault was queued: wait for a redirect
+} st_t;
+st_t         st;
+logic [31:0] m_pa;               // physical address of the active fill / CI stream
+logic        m_alloc;            // 1 = line fill allocates into way m_way
+logic  [1:0] m_way;
+
 // The data RAMs hold a long word per address ({set, A3:A2}): F1 reads its
 // long word of each way directly, and a fill writes each beat into the
 // victim way as it arrives.  The victim is invalidated and given its new
@@ -373,15 +388,6 @@ endgenerate
 //--------------------------------------------------------------------------
 // state
 //--------------------------------------------------------------------------
-typedef enum logic [2:0] {
-	S_RUN,     // pipelined fetch
-	S_WALK,    // waiting for the DMU's table walk
-	S_FILL,    // line fill burst
-	S_CI,      // cache-inhibited long word stream
-	S_HALT     // a fault was queued: wait for a redirect
-} st_t;
-st_t st;
-
 logic        fnew;             // the next F0 starts a redirected stream
 
 // F1
@@ -402,10 +408,8 @@ logic        b_req_r;          // request pending (not granted yet)
 logic        busy;             // a bus transaction is latched
 logic        stale;            // ... for a stream that was redirected away
 logic [31:0] m_la;             // the fetch address
-logic [31:0] m_pa;
 logic  [1:0] m_upa;
-logic        m_s, m_dem, m_ci, m_alloc;
-logic  [1:0] m_way;
+logic        m_s, m_dem, m_ci;
 
 // invalidation
 logic        inv_busy, inv_hold, inv_ph;
