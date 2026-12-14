@@ -193,11 +193,12 @@ wire        img_readonly;
 wire [63:0] img_size;
 wire  [2:0] sd_unit;
 wire [31:0] sd_lba;
+wire  [5:0] sd_blk_cnt;
 wire        sd_rd, sd_wr, sd_busy;
 wire [13:0] sd_buff_addr;
 wire  [7:0] sd_buff_dout, sd_buff_din;
 wire        sd_buff_wr;
-wire  [3:0] scsi_onehot = 4'd1 << sd_unit[1:0];
+wire  [3:0] scsi_onehot = (sd_unit < 3'd4) ? (4'd1 << sd_unit[1:0]) : 4'd0;
 wire        sd_ack      = (sd_unit < 3'd4) ? sd_ack_v[sd_unit[1:0]] : 1'b0;
 // the floppy's own request on slot 4 (tc_machine / next_floppy)
 wire [31:0] fsd_lba;
@@ -238,7 +239,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(5)) hps_io
 	.sd_rd({fsd_rd, {4{sd_rd}} & scsi_onehot}),
 	.sd_wr({fsd_wr, {4{sd_wr}} & scsi_onehot}),
 	.sd_ack(sd_ack_v),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0, 6'd0}),
+	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, sd_blk_cnt, 6'd0}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din, fsd_buff_din}),
@@ -471,6 +472,7 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.img_size(img_size),
 	.sd_unit(sd_unit),
 	.sd_lba(sd_lba),
+	.sd_blk_cnt(sd_blk_cnt),
 	.sd_rd(sd_rd),
 	.sd_wr(sd_wr),
 	.sd_ack(sd_ack),

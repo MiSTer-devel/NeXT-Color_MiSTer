@@ -77,6 +77,7 @@ V_SRC = \
 	$(RTL)/dsp56k/dsp56k_core.sv \
 	$(RTL)/dsp56k/next_dsp_periph.sv \
 	$(RTL)/tc_scsi.sv \
+	$(RTL)/next_cd_audio.sv \
 	$(RTL)/next_floppy.sv \
 	$(RTL)/next_enet_bridge.sv \
 	$(RTL)/next_ddram_arb.sv \

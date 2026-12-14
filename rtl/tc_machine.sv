@@ -109,6 +109,7 @@ module tc_machine
 	input      [63:0] img_size,
 	output      [2:0] sd_unit,
 	output     [31:0] sd_lba,
+	output      [5:0] sd_blk_cnt,
 	output            sd_rd,
 	output            sd_wr,
 	input             sd_ack,
@@ -534,6 +535,20 @@ tc_bt463 dac (
 
 // KMS (keyboard / mouse / sound out; the sound-out DMA channel is tc_tdma's)
 wire [31:0] kms_rdata; wire kms_ack;
+// Saturating 16-bit stereo sum of KMS sound-out and slot-3 Redbook CDDA:
+// sign-extend to 17 bits and clamp signed overflow (^mix[16:15]) to
+// +32767 / -32768 so concurrent full-scale playback never wraps.
+wire signed [15:0] kms_audio_l, kms_audio_r, cd_audio_l, cd_audio_r;
+wire signed [16:0] mix_audio_l = {kms_audio_l[15], kms_audio_l} + {cd_audio_l[15], cd_audio_l};
+wire signed [16:0] mix_audio_r = {kms_audio_r[15], kms_audio_r} + {cd_audio_r[15], cd_audio_r};
+reg         [15:0] audio_l_r, audio_r_r;
+always @(posedge clk) begin
+	audio_l_r <= (^mix_audio_l[16:15]) ? {mix_audio_l[16], {15{mix_audio_l[15]}}} : mix_audio_l[15:0];
+	audio_r_r <= (^mix_audio_r[16:15]) ? {mix_audio_r[16], {15{mix_audio_r[15]}}} : mix_audio_r[15:0];
+end
+assign audio_l = audio_l_r;
+assign audio_r = audio_r_r;
+
 tc_kms #(.CLK_HZ(CLK_HZ)) kms (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_dev == D_KMS && !io_tmc), .we(io_we), .addr(io_addr[3:2]), .be(io_be), .wdata(io_wdata),
@@ -543,7 +558,7 @@ tc_kms #(.CLK_HZ(CLK_HZ)) kms (
 	.int_keymouse(int_keymouse), .nmi(int_kms_nmi), .power_key(kms_power_key),
 	.reset_req(reset_req), .dbg_cmd(),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
-	.int_snd_ovrun(int_snd_ovrun), .audio_l(audio_l), .audio_r(audio_r)
+	.int_snd_ovrun(int_snd_ovrun), .audio_l(kms_audio_l), .audio_r(kms_audio_r)
 );
 
 // PC-chip DMA channels (HS 7): rtl/tc_tdma.sv, every channel's registers;
@@ -597,7 +612,20 @@ tc_tdma dma (
 );
 
 // NCR 53C90 + SCSI DMA control + targets on the SD slots (HS 9):
-// rtl/tc_scsi.sv.  The floppy's share of the channel is tied off inside.
+// rtl/tc_scsi.sv, sharing slot 3 (CD-ROM) with next_cd_audio below.
+wire  [2:0] scsi_sd_unit;
+wire [31:0] scsi_sd_lba, ca_lba;
+wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb;
+wire  [5:0] ca_blk_cnt;
+reg         cd_mounted = 1'b0;
+always @(posedge clk) if (img_mounted[3]) cd_mounted <= (img_size != 64'd0);
+
+assign sd_unit    = ca_act ? 3'd3 : scsi_sd_unit;
+assign sd_lba     = ca_act ? ca_lba : scsi_sd_lba;
+assign sd_blk_cnt = ca_act ? ca_blk_cnt : 6'd0;
+assign sd_rd      = scsi_sd_rd | ca_rd;
+assign sd_busy    = scsi_sd_busy | ca_act;
+
 tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_dev == D_ESP && !io_tmc), .we(io_we),
@@ -609,12 +637,22 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 	.ch_bufreset(ch_bufreset), .ch_bufofs(ch_bufofs),
 	.int_scsi(int_scsi),
 	.img_mounted(img_mounted), .img_readonly(img_readonly), .img_size(img_size),
-	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
+	.sd_unit(scsi_sd_unit), .sd_lba(scsi_sd_lba), .sd_rd(scsi_sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(),
+	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act), .cd_fwd_stb(cd_fwd_stb),
 	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
 	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
 	.flp_done(flp_done)
+);
+
+next_cd_audio #(.CLK_HZ(CLK_HZ)) cd_audio (
+	.clk(clk), .rst(dev_rst),
+	.mounted(cd_mounted), .fwd_stb(cd_fwd_stb), .stop_stb(1'b0),
+	.scsi_busy(scsi_sd_busy),
+	.ch_req(ca_req), .ch_act(ca_act),
+	.io_rd(ca_rd), .io_lba(ca_lba), .io_blk_cnt(ca_blk_cnt), .io_ack(sd_ack),
+	.sd_buff_addr(sd_buff_addr[12:0]), .sd_buff_dout(sd_buff_dout), .sd_buff_wr(sd_buff_wr),
+	.snd_l(cd_audio_l), .snd_r(cd_audio_r)
 );
 
 wire        br_m_req, br_m_we, br_m_ack;   // next_enet_bridge's mailbox port
