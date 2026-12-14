@@ -274,11 +274,11 @@ endfunction
 // channel state
 //----------------------------------------------------------------------------
 reg  [7:0] c_en, c_sup, c_cmp, c_bex, c_dir;    // CSR bits 24, 25, 27, 28; DEV2M (bit 7: no channel)
-reg [31:0] s_next, s_limit, s_start, s_stop;     // the SCSI channel's pointers
+reg [31:0] s_next, s_limit;                      // the SCSI channel's active pointers
 reg [31:0] t_next, t_limit, t_start, t_stop;     // Ethernet TX
 reg [31:0] r_next, r_limit, r_start, r_stop;     // Ethernet RX
-reg [31:0] o_next, o_limit, o_start, o_stop;     // sound out
-reg [31:0] p_next, p_limit, p_start, p_stop;     // DSP
+reg [31:0] o_next, o_limit;                      // sound out
+reg [31:0] p_next, p_limit;                      // DSP
 reg [31:0] en_rx_saved_limit;                    // dma.c:852, read at $02004050
 
 wire [31:0] t_end = {2'b00, t_limit[29:0]};      // ENADDR(limit), dma.c:798
@@ -343,8 +343,10 @@ end
 
 wire [4:0] ram_idx = is_plain ? {code[2] ? 3'd7 : 3'd0, rsel} :
                      {ch, is_init ? 2'd0 : rsel};
-wire       ch_ff   = (ch == C_SCSI) || (ch == C_ENTX) || (ch == C_ENRX) ||
-                     (ch == C_SNDOUT) || (ch == C_DSP);       // pointers in flip-flops
+wire       ch_ss   = (ch == C_SCSI) || (ch == C_SNDOUT) || (ch == C_DSP);
+wire       ch_ff   = ch_ss || (ch == C_ENTX) || (ch == C_ENRX);
+wire       ss_hit  = is_ptr && ch_ss && rsel[1];
+wire       ss_we   = stb && we && ss_hit;
 wire       ram_hit = ((is_ptr || is_init) && !ch_ff) || is_plain;
 wire       ram_we  = stb && we && ram_hit;
 
@@ -356,27 +358,97 @@ always @(posedge clk) begin
 	if (ram_we && be[0]) ram0[ram_idx] <= wdata[7:0];
 end
 
+// Start/Stop M10K storage for C_SCSI, C_SNDOUT, C_DSP (saves 256 FFs
+// and shrinks ff_ptr_q from 24:1 to 12:1).  One bank serves CPU reads on stb,
+// a mirror bank pre-reads {Start, Stop} for the active/upcoming DMA channel.
+(* ramstyle = "M10K, no_rw_check" *) reg [7:0] ss_c7 [0:7], ss_c6 [0:7], ss_c5 [0:7], ss_c4 [0:7];
+(* ramstyle = "M10K, no_rw_check" *) reg [7:0] ss_c3 [0:7], ss_c2 [0:7], ss_c1 [0:7], ss_c0 [0:7];
+(* ramstyle = "M10K, no_rw_check" *) reg [7:0] ss_d7 [0:7], ss_d6 [0:7], ss_d5 [0:7], ss_d4 [0:7];
+(* ramstyle = "M10K, no_rw_check" *) reg [7:0] ss_d3 [0:7], ss_d2 [0:7], ss_d1 [0:7], ss_d0 [0:7];
+reg [63:0] ss_cpu_q, ss_dma_raw;
+reg  [7:0] ss_v_start, ss_v_stop;
+reg  [2:0] ss_dma_idx_q;
+reg        fwd_ss_we, fwd_ss_stop;
+reg  [2:0] fwd_ss_ch;
+reg  [3:0] fwd_ss_be;
+reg [31:0] fwd_ss_wd;
+wire [2:0] dma_ss_ch;
+
+integer ssi;
+initial for (ssi = 0; ssi < 8; ssi = ssi + 1) begin
+	ss_c7[ssi] = 0; ss_c6[ssi] = 0; ss_c5[ssi] = 0; ss_c4[ssi] = 0;
+	ss_c3[ssi] = 0; ss_c2[ssi] = 0; ss_c1[ssi] = 0; ss_c0[ssi] = 0;
+	ss_d7[ssi] = 0; ss_d6[ssi] = 0; ss_d5[ssi] = 0; ss_d4[ssi] = 0;
+	ss_d3[ssi] = 0; ss_d2[ssi] = 0; ss_d1[ssi] = 0; ss_d0[ssi] = 0;
+end
+
+wire ss_w7 = ss_we && !rsel[0] && (be[3] || !ss_v_start[ch]);
+wire ss_w6 = ss_we && !rsel[0] && (be[2] || !ss_v_start[ch]);
+wire ss_w5 = ss_we && !rsel[0] && (be[1] || !ss_v_start[ch]);
+wire ss_w4 = ss_we && !rsel[0] && (be[0] || !ss_v_start[ch]);
+wire ss_w3 = ss_we &&  rsel[0] && (be[3] || !ss_v_stop[ch]);
+wire ss_w2 = ss_we &&  rsel[0] && (be[2] || !ss_v_stop[ch]);
+wire ss_w1 = ss_we &&  rsel[0] && (be[1] || !ss_v_stop[ch]);
+wire ss_w0 = ss_we &&  rsel[0] && (be[0] || !ss_v_stop[ch]);
+wire [7:0] ss_d_b3 = be[3] ? wdata[31:24] : 8'd0;
+wire [7:0] ss_d_b2 = be[2] ? wdata[23:16] : 8'd0;
+wire [7:0] ss_d_b1 = be[1] ? wdata[15:8]  : 8'd0;
+wire [7:0] ss_d_b0 = be[0] ? wdata[7:0]   : 8'd0;
+
+always @(posedge clk) begin
+	if (stb) ss_cpu_q <= {ss_c7[ch], ss_c6[ch], ss_c5[ch], ss_c4[ch],
+	                      ss_c3[ch], ss_c2[ch], ss_c1[ch], ss_c0[ch]};
+	ss_dma_raw   <= {ss_d7[dma_ss_ch], ss_d6[dma_ss_ch], ss_d5[dma_ss_ch], ss_d4[dma_ss_ch],
+	                 ss_d3[dma_ss_ch], ss_d2[dma_ss_ch], ss_d1[dma_ss_ch], ss_d0[dma_ss_ch]};
+	ss_dma_idx_q <= dma_ss_ch;
+	fwd_ss_we    <= ss_we && !reset;
+	fwd_ss_ch    <= ch;
+	fwd_ss_stop  <= rsel[0];
+	fwd_ss_be    <= be;
+	fwd_ss_wd    <= wdata;
+	if (ss_w7) begin ss_c7[ch] <= ss_d_b3; ss_d7[ch] <= ss_d_b3; end
+	if (ss_w6) begin ss_c6[ch] <= ss_d_b2; ss_d6[ch] <= ss_d_b2; end
+	if (ss_w5) begin ss_c5[ch] <= ss_d_b1; ss_d5[ch] <= ss_d_b1; end
+	if (ss_w4) begin ss_c4[ch] <= ss_d_b0; ss_d4[ch] <= ss_d_b0; end
+	if (ss_w3) begin ss_c3[ch] <= ss_d_b3; ss_d3[ch] <= ss_d_b3; end
+	if (ss_w2) begin ss_c2[ch] <= ss_d_b2; ss_d2[ch] <= ss_d_b2; end
+	if (ss_w1) begin ss_c1[ch] <= ss_d_b1; ss_d1[ch] <= ss_d_b1; end
+	if (ss_w0) begin ss_c0[ch] <= ss_d_b0; ss_d0[ch] <= ss_d_b0; end
+	if (reset) begin
+		ss_v_start <= 8'd0;
+		ss_v_stop  <= 8'd0;
+	end else if (ss_we) begin
+		if (!rsel[0]) ss_v_start[ch] <= 1'b1;
+		else          ss_v_stop[ch]  <= 1'b1;
+	end
+end
+
+wire [31:0] ss_dma_s0 = ss_v_start[ss_dma_idx_q] ? ss_dma_raw[63:32] : 32'd0;
+wire [31:0] ss_dma_p0 = ss_v_stop[ss_dma_idx_q]  ? ss_dma_raw[31:0]  : 32'd0;
+wire [31:0] ss_dma_start = (fwd_ss_we && !fwd_ss_stop && fwd_ss_ch == ss_dma_idx_q)
+                           ? merge(ss_dma_s0, fwd_ss_wd, fwd_ss_be) : ss_dma_s0;
+wire [31:0] ss_dma_stop  = (fwd_ss_we &&  fwd_ss_stop && fwd_ss_ch == ss_dma_idx_q)
+                           ? merge(ss_dma_p0, fwd_ss_wd, fwd_ss_be) : ss_dma_p0;
+
 //----------------------------------------------------------------------------
 // register read: flip-flop sources sampled with stb, the RAM word one clock
 // later; ack two clocks after stb.
 //----------------------------------------------------------------------------
-reg        p_stb, p_ram;
+reg        p_stb, p_ram, p_ss, p_ss_stop, p_ss_valid;
 reg [31:0] p_ff;
 
-wire [31:0] s_ptr_q = (rsel == 2'd0) ? s_next  : (rsel == 2'd1) ? s_limit :
-                      (rsel == 2'd2) ? s_start : s_stop;
+wire [31:0] s_ptr_q = rsel[0] ? s_limit : s_next;
 wire [31:0] t_ptr_q = (rsel == 2'd0) ? t_next  : (rsel == 2'd1) ? t_limit :
                       (rsel == 2'd2) ? t_start : t_stop;
 wire [31:0] r_ptr_q = (rsel == 2'd0) ? r_next  : (rsel == 2'd1) ? r_limit :
                       (rsel == 2'd2) ? r_start : r_stop;
-wire [31:0] o_ptr_q = (rsel == 2'd0) ? o_next  : (rsel == 2'd1) ? o_limit :
-                      (rsel == 2'd2) ? o_start : o_stop;
-wire [31:0] p_ptr_q = (rsel == 2'd0) ? p_next  : (rsel == 2'd1) ? p_limit :
-                      (rsel == 2'd2) ? p_start : p_stop;
+wire [31:0] o_ptr_q = rsel[0] ? o_limit : o_next;
+wire [31:0] p_ptr_q = rsel[0] ? p_limit : p_next;
 wire [31:0] ff_ptr_q = (ch == C_ENTX) ? t_ptr_q : (ch == C_ENRX) ? r_ptr_q :
                        (ch == C_SNDOUT) ? o_ptr_q : (ch == C_DSP) ? p_ptr_q : s_ptr_q;
 wire [31:0] ff_next  = (ch == C_ENTX) ? t_next  : (ch == C_ENRX) ? r_next  :
                        (ch == C_SNDOUT) ? o_next : (ch == C_DSP) ? p_next : s_next;
+(* keep = 1 *) wire [31:0] w_merged = merge(is_init ? ff_next : ff_ptr_q, wdata, be);
 
 always @(posedge clk) begin
 	if (reset) begin
@@ -388,13 +460,17 @@ always @(posedge clk) begin
 		ack   <= p_stb;
 	end
 	if (stb) begin
-		p_ram <= ram_hit;
-		p_ff  <= is_csr  ? {3'b000, c_bex[ch], c_cmp[ch], 1'b0, c_sup[ch], c_en[ch], 24'd0} :
-		         is_slim ? en_rx_saved_limit :
-		         (is_ptr  && ch_ff) ? ff_ptr_q :
-		         (is_init && ch_ff) ? ff_next : 32'd0;
+		p_ram      <= ram_hit;
+		p_ss       <= ss_hit;
+		p_ss_stop  <= rsel[0];
+		p_ss_valid <= rsel[0] ? ss_v_stop[ch] : ss_v_start[ch];
+		p_ff       <= is_csr  ? {3'b000, c_bex[ch], c_cmp[ch], 1'b0, c_sup[ch], c_en[ch], 24'd0} :
+		              is_slim ? en_rx_saved_limit :
+		              (is_ptr  && ch_ff && !ss_hit) ? ff_ptr_q :
+		              (is_init && ch_ff) ? ff_next : 32'd0;
 	end
-	if (p_stb) rdata <= p_ram ? ram_q : p_ff;
+	if (p_stb) rdata <= p_ss  ? (p_ss_valid ? (p_ss_stop ? ss_cpu_q[31:0] : ss_cpu_q[63:32]) : 32'd0) :
+	                    p_ram ? ram_q : p_ff;
 end
 
 //----------------------------------------------------------------------------
@@ -403,10 +479,16 @@ end
 localparam [2:0] O_SCSI = 3'd0, O_ENRX = 3'd1, O_ENTX = 3'd2, O_SNDO = 3'd3, O_DSP = 3'd4;
 reg  [2:0] m_owner;     // whose longword is on the memory master
 reg  [2:0] m_n;         // its byte count (Ethernet)
-reg eval_pend;          // an eval arrived while a SCSI word was in flight
+reg eval_pend;          // a SCSI eval waiting for in-flight word or Start/Stop pre-read
 reg orphan;             // the SCSI / sound client dropped its request before the word finished
 reg o_cancel;           // the sound out channel was RESET while its word was in flight
 reg p_cancel;           // the DSP channel was RESET while its byte was in flight
+
+assign dma_ss_ch = m_req ? ((m_owner == O_DSP)  ? C_DSP    :
+                            (m_owner == O_SNDO) ? C_SNDOUT : C_SCSI) :
+                   (sc_req && !sc_ack && !sc_err) ? C_SCSI   :
+                   (so_req && !so_ack && so_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_SNDOUT :
+                   (dd_req && !dd_ack && dd_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_DSP    : C_SCSI;
 
 // the TX frame's bytes left in the longword at Next (Next stays on a
 // longword until the frame's last one)
@@ -432,11 +514,11 @@ always @(posedge clk) begin : engine
 	if (reset) begin
 		// DMA_Reset (dma.c:1226): every CSR cleared
 		c_en <= 8'd0; c_sup <= 8'd0; c_cmp <= 8'd0; c_bex <= 8'd0; c_dir <= 8'd0;
-		s_next <= 32'd0; s_limit <= 32'd0; s_start <= 32'd0; s_stop <= 32'd0;
+		s_next <= 32'd0; s_limit <= 32'd0;
 		t_next <= 32'd0; t_limit <= 32'd0; t_start <= 32'd0; t_stop <= 32'd0;
 		r_next <= 32'd0; r_limit <= 32'd0; r_start <= 32'd0; r_stop <= 32'd0;
-		o_next <= 32'd0; o_limit <= 32'd0; o_start <= 32'd0; o_stop <= 32'd0;
-		p_next <= 32'd0; p_limit <= 32'd0; p_start <= 32'd0; p_stop <= 32'd0;
+		o_next <= 32'd0; o_limit <= 32'd0;
+		p_next <= 32'd0; p_limit <= 32'd0;
 		en_rx_saved_limit <= 32'd0;
 		er_nibble <= 4'd0;
 		m_req <= 1'b0; m_we <= 1'b0; m_addr <= 30'd0; m_be <= 4'h0; m_wdata <= 32'd0;
@@ -526,8 +608,8 @@ always @(posedge clk) begin : engine
 						c_cmp[C_DSP] <= 1'b1;
 						if (c_sup[C_DSP]) begin
 							c_sup[C_DSP] <= 1'b0;
-							p_next  <= p_start;
-							p_limit <= p_stop;
+							p_next  <= ss_dma_start;
+							p_limit <= ss_dma_stop;
 						end
 						else c_en[C_DSP] <= 1'b0;
 					end
@@ -542,8 +624,8 @@ always @(posedge clk) begin : engine
 						c_cmp[C_SNDOUT] <= 1'b1;
 						if (c_sup[C_SNDOUT]) begin
 							c_sup[C_SNDOUT] <= 1'b0;       // 1st done
-							o_next  <= o_start;
-							o_limit <= o_stop;
+							o_next  <= ss_dma_start;
+							o_limit <= ss_dma_stop;
 						end
 						else c_en[C_SNDOUT] <= 1'b0;       // all done
 					end
@@ -598,22 +680,22 @@ always @(posedge clk) begin : engine
 		// SCSI: dma_interrupt() (dma.c:361-381).  Its callers return early
 		// on a disabled channel (dma.c:391, 455, 501), hence the ENABLE test.
 		//------------------------------------------------------------
-		if ((sc_eval || eval_pend) && m_req && m_owner == O_SCSI)
+		if (sc_eval)
 			eval_pend <= 1'b1;
-		else if (sc_eval || eval_pend) begin
+		else if (eval_pend && !(m_req && m_owner == O_SCSI) && ss_dma_idx_q == C_SCSI) begin
 			eval_pend <= 1'b0;
 			if (c_en[C_SCSI] && !s_lt) begin
 				ev[C_SCSI] = 1'b1;
 				c_cmp[C_SCSI] <= 1'b1;
 				if (c_sup[C_SCSI]) begin
 					c_sup[C_SCSI] <= 1'b0;             // 1st done
-					if (s_start[1:0] != 2'd0 || s_stop[3:0] != 4'd0) begin
+					if (ss_dma_start[1:0] != 2'd0 || ss_dma_stop[3:0] != 4'd0) begin
 						c_en[C_SCSI]  <= 1'b0;         // misaligned window: dma.c:395
 						c_bex[C_SCSI] <= 1'b1;
 					end
 					else begin
-						s_next  <= s_start;
-						s_limit <= s_stop;
+						s_next  <= ss_dma_start;
+						s_limit <= ss_dma_stop;
 					end
 				end
 				else c_en[C_SCSI] <= 1'b0;             // all done
@@ -684,51 +766,36 @@ always @(posedge clk) begin : engine
 				if (wcmd[3] && (c_en[ch] || wcmd[0]) && !ev[ch])
 					c_cmp[ch] <= 1'b0;
 			end
-			if (is_ptr && ch == C_SCSI) begin
-				case (rsel)
-				2'd0: s_next  <= merge(s_next,  wdata, be);
-				2'd1: s_limit <= merge(s_limit, wdata, be);
-				2'd2: s_start <= merge(s_start, wdata, be);
-				default: s_stop <= merge(s_stop, wdata, be);
+			if (is_ptr && !ss_hit) begin
+				case (ch)
+				C_SCSI:   if (rsel[0]) s_limit <= w_merged; else s_next <= w_merged;
+				C_ENTX: case (rsel)
+					2'd0: t_next  <= w_merged;
+					2'd1: t_limit <= w_merged;
+					2'd2: t_start <= w_merged;
+					default: t_stop <= w_merged;
+				endcase
+				C_ENRX: case (rsel)
+					2'd0: r_next  <= w_merged;
+					2'd1: r_limit <= w_merged;
+					2'd2: r_start <= w_merged;
+					default: r_stop <= w_merged;
+				endcase
+				C_SNDOUT: if (rsel[0]) o_limit <= w_merged; else o_next <= w_merged;
+				C_DSP:    if (rsel[0]) p_limit <= w_merged; else p_next <= w_merged;
+				default: ;
 				endcase
 			end
-			if (is_ptr && ch == C_ENTX) begin
-				case (rsel)
-				2'd0: t_next  <= merge(t_next,  wdata, be);
-				2'd1: t_limit <= merge(t_limit, wdata, be);
-				2'd2: t_start <= merge(t_start, wdata, be);
-				default: t_stop <= merge(t_stop, wdata, be);
+			if (is_init) begin
+				case (ch)
+				C_SCSI:   s_next <= init_val;
+				C_ENTX:   t_next <= w_merged;
+				C_ENRX:   r_next <= w_merged;
+				C_SNDOUT: o_next <= w_merged;
+				C_DSP:    p_next <= w_merged;
+				default: ;
 				endcase
 			end
-			if (is_ptr && ch == C_ENRX) begin
-				case (rsel)
-				2'd0: r_next  <= merge(r_next,  wdata, be);
-				2'd1: r_limit <= merge(r_limit, wdata, be);
-				2'd2: r_start <= merge(r_start, wdata, be);
-				default: r_stop <= merge(r_stop, wdata, be);
-				endcase
-			end
-			if (is_ptr && ch == C_SNDOUT) begin
-				case (rsel)
-				2'd0: o_next  <= merge(o_next,  wdata, be);
-				2'd1: o_limit <= merge(o_limit, wdata, be);
-				2'd2: o_start <= merge(o_start, wdata, be);
-				default: o_stop <= merge(o_stop, wdata, be);
-				endcase
-			end
-			if (is_init && ch == C_SCSI) s_next <= init_val;
-			if (is_init && ch == C_ENTX) t_next <= merge(t_next, wdata, be);
-			if (is_init && ch == C_ENRX) r_next <= merge(r_next, wdata, be);
-			if (is_init && ch == C_SNDOUT) o_next <= merge(o_next, wdata, be);
-			if (is_ptr && ch == C_DSP) begin
-				case (rsel)
-				2'd0: p_next  <= merge(p_next,  wdata, be);
-				2'd1: p_limit <= merge(p_limit, wdata, be);
-				2'd2: p_start <= merge(p_start, wdata, be);
-				default: p_stop <= merge(p_stop, wdata, be);
-				endcase
-			end
-			if (is_init && ch == C_DSP) p_next <= merge(p_next, wdata, be);
 		end
 	end
 end
