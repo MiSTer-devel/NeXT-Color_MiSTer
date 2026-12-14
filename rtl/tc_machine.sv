@@ -150,7 +150,8 @@ module tc_machine
 	output            led,
 	output            reset_req,          // KMS magic reset: the top resets the machine
 
-	// sound out (tc_kms): signed 16-bit stereo, new value per 44.1 kHz tick
+	// sound in (next_audio_adc) and sound out (tc_kms + next_cd_audio)
+	input signed [15:0] audio_in,
 	output     [15:0] audio_l,
 	output     [15:0] audio_r,
 
@@ -534,6 +535,9 @@ tc_bt463 dac (
 
 // KMS (keyboard / mouse / sound out; the sound-out DMA channel is tc_tdma's)
 wire [31:0] kms_rdata; wire kms_ack;
+wire        si_req, si_eval, si_ack, si_blkend, si_avail;
+wire [31:0] si_wdata;
+
 tc_kms #(.CLK_HZ(CLK_HZ)) kms (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_dev == D_KMS && !io_tmc), .we(io_we), .addr(io_addr[3:2]), .be(io_be), .wdata(io_wdata),
@@ -543,6 +547,9 @@ tc_kms #(.CLK_HZ(CLK_HZ)) kms (
 	.int_keymouse(int_keymouse), .nmi(int_kms_nmi), .power_key(kms_power_key),
 	.reset_req(reset_req), .dbg_cmd(),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
+	.audio_in(audio_in),
+	.si_req(si_req), .si_wdata(si_wdata), .si_eval(si_eval),
+	.si_ack(si_ack), .si_blkend(si_blkend), .si_avail(si_avail),
 	.int_snd_ovrun(int_snd_ovrun), .audio_l(audio_l), .audio_r(audio_r)
 );
 
@@ -589,6 +596,8 @@ tc_tdma dma (
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
 	.er_nibble(er_nibble),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
+	.si_req(si_req), .si_wdata(si_wdata), .si_eval(si_eval),
+	.si_ack(si_ack), .si_blkend(si_blkend), .si_avail(si_avail),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
 	.int_scsi_dma(int_scsi_dma), .int_snd_out_dma(int_snd_out_dma),

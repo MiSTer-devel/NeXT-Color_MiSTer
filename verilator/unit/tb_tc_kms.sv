@@ -62,6 +62,10 @@ logic [31:0] so_rdata = 32'd0;
 int          src_n = 0;                  // frames left in the channel's buffer
 int          src_i = 0;                  // number of the next frame
 wire         so_avail = (src_n > 0);
+logic signed [15:0] audio_in = 16'sd0;
+wire         si_req, si_eval;
+wire  [31:0] si_wdata;
+logic        si_ack = 1'b0, si_blkend = 1'b0, si_avail = 1'b0;
 wire signed [15:0] audio_l, audio_r;
 
 tc_kms #(.CLK_HZ(33000000)) dut (.*);

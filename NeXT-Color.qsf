@@ -144,6 +144,8 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
 # snoop on 6/6 (524-528 s); 20261010 4/4.
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|next_audio_adc:adc_input"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|next_audio_adc:adc_input"
 
 #set_global_assignment -name VERILOG_MACRO "MISTER_FB=1"
 

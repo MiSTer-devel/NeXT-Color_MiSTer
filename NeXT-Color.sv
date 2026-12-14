@@ -44,7 +44,7 @@ module emu
 
 ///////// Default values for ports not used yet /////////
 
-assign ADC_BUS  = 'Z;
+// ADC_BUS is driven by next_audio_adc below
 // serial ports: see "Serial ports, MT32-pi" below
 assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
@@ -125,6 +125,7 @@ localparam CONF_STR = {
 
 	// Input acts at once (not latched)
 	"P3O[9],Swap Alt/Win keys,No,Yes;",
+	"P3O[16],Audio input,Silence,ADC;",
 
 	// tc_scc, at once: which serial port is the MiSTer UART (Main's UART
 	// menu, e.g. MIDI: NeXTSTEP's MIDI unit 0 is port A, unit 1 is port B)
@@ -417,6 +418,15 @@ wire   [7:0] pal_d;
 wire        vbl_pulse;
 wire        led;
 
+wire signed [15:0] adc_audio_in;
+next_audio_adc #(.CLK_REAL_HZ(CLK_SYS_HZ)) adc_input
+(
+	.clk(clk_sys),
+	.reset(reset),
+	.ADC_BUS(ADC_BUS),
+	.audio_in(adc_audio_in)
+);
+
 tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 (
 	.clk(clk_sys),
@@ -501,6 +511,7 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 
 	.led(led),
 	.reset_req(reset_req),
+	.audio_in(status[16] ? adc_audio_in : 16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(),

@@ -193,6 +193,14 @@ module tc_tdma
 	output reg [31:0] so_rdata,      // one frame {L[15:0], R[15:0]}
 	output            so_avail,      // ENABLE and Next < Limit
 
+	// sound in channel client port (tc_kms si_*): sound box -> memory
+	input             si_req,        // level: write si_wdata longword at Next
+	input      [31:0] si_wdata,      // four 8-bit mu-law samples, oldest in [31:24]
+	input             si_eval,       // pulse: sample arrived with !si_avail (dma_sndin_intr)
+	output reg        si_ack,        // pulse: written, Next already advanced
+	output reg        si_blkend,     // pulse: buffer ended without SUPDATE
+	output            si_avail,      // ENABLE and Next < Limit (aligned)
+
 	// DSP channel client port (tc_dsp dd_*): one byte per request
 	input             dd_req,        // level: move one byte at Next
 	input             dd_we,         // 1 = device to memory
@@ -278,6 +286,7 @@ reg [31:0] s_next, s_limit;                      // the SCSI channel's active po
 reg [31:0] t_next, t_limit, t_start, t_stop;     // Ethernet TX
 reg [31:0] r_next, r_limit, r_start, r_stop;     // Ethernet RX
 reg [31:0] o_next, o_limit;                      // sound out
+reg [31:0] i_next, i_limit;                      // sound in
 reg [31:0] p_next, p_limit;                      // DSP
 reg [31:0] en_rx_saved_limit;                    // dma.c:852, read at $02004050
 
@@ -305,6 +314,13 @@ wire [30:0] o_d    = {1'b0, o_limit[31:2]} - {1'b0, o_next[31:2]};
 wire        o_lt   = !o_d[30] && (o_d[29:0] != 30'd0);     // Next < Limit
 wire        o_last = (o_d[29:0] == 30'd1);                  // this word reaches Limit
 assign so_avail    = c_en[C_SNDOUT] && o_lt;
+// sound in, in aligned longwords (dma.c:729-764)
+wire [30:0] i_d    = {1'b0, i_limit[31:2]} - {1'b0, i_next[31:2]};
+wire        i_bad  = (i_next[1:0] != 2'd0) || (i_limit[1:0] != 2'd0) || i_d[30];
+wire        i_eq   = !i_bad && (i_d[29:0] == 30'd0);
+wire        i_lt   = !i_bad && (i_d[29:0] != 30'd0);
+wire        i_last = (i_d[29:0] == 30'd1);
+assign si_avail    = c_en[C_SNDIN] && i_lt;
 // DSP, in bytes (dma_dsp_ready): Next < Limit, and the byte that reaches it
 wire [32:0] p_d    = {1'b0, p_limit} - {1'b0, p_next};
 wire        p_lt   = !p_d[32] && (p_d[31:0] != 32'd0);
@@ -343,7 +359,7 @@ end
 
 wire [4:0] ram_idx = is_plain ? {code[2] ? 3'd7 : 3'd0, rsel} :
                      {ch, is_init ? 2'd0 : rsel};
-wire       ch_ss   = (ch == C_SCSI) || (ch == C_SNDOUT) || (ch == C_DSP);
+wire       ch_ss   = (ch == C_SCSI) || (ch == C_SNDOUT) || (ch == C_SNDIN) || (ch == C_DSP);
 wire       ch_ff   = ch_ss || (ch == C_ENTX) || (ch == C_ENRX);
 wire       ss_hit  = is_ptr && ch_ss && rsel[1];
 wire       ss_we   = stb && we && ss_hit;
@@ -358,7 +374,7 @@ always @(posedge clk) begin
 	if (ram_we && be[0]) ram0[ram_idx] <= wdata[7:0];
 end
 
-// Start/Stop M10K storage for C_SCSI, C_SNDOUT, C_DSP (saves 256 FFs
+// Start/Stop M10K storage for C_SCSI, C_SNDOUT, C_SNDIN, C_DSP (saves 256 FFs
 // and shrinks ff_ptr_q from 24:1 to 12:1).  One bank serves CPU reads on stb,
 // a mirror bank pre-reads {Start, Stop} for the active/upcoming DMA channel.
 (* ramstyle = "M10K, no_rw_check" *) reg [7:0] ss_c7 [0:7], ss_c6 [0:7], ss_c5 [0:7], ss_c4 [0:7];
@@ -443,11 +459,14 @@ wire [31:0] t_ptr_q = (rsel == 2'd0) ? t_next  : (rsel == 2'd1) ? t_limit :
 wire [31:0] r_ptr_q = (rsel == 2'd0) ? r_next  : (rsel == 2'd1) ? r_limit :
                       (rsel == 2'd2) ? r_start : r_stop;
 wire [31:0] o_ptr_q = rsel[0] ? o_limit : o_next;
+wire [31:0] i_ptr_q = rsel[0] ? i_limit : i_next;
 wire [31:0] p_ptr_q = rsel[0] ? p_limit : p_next;
 wire [31:0] ff_ptr_q = (ch == C_ENTX) ? t_ptr_q : (ch == C_ENRX) ? r_ptr_q :
-                       (ch == C_SNDOUT) ? o_ptr_q : (ch == C_DSP) ? p_ptr_q : s_ptr_q;
+                       (ch == C_SNDOUT) ? o_ptr_q : (ch == C_SNDIN) ? i_ptr_q :
+                       (ch == C_DSP) ? p_ptr_q : s_ptr_q;
 wire [31:0] ff_next  = (ch == C_ENTX) ? t_next  : (ch == C_ENRX) ? r_next  :
-                       (ch == C_SNDOUT) ? o_next : (ch == C_DSP) ? p_next : s_next;
+                       (ch == C_SNDOUT) ? o_next : (ch == C_SNDIN) ? i_next :
+                       (ch == C_DSP) ? p_next : s_next;
 (* keep = 1 *) wire [31:0] w_merged = merge(is_init ? ff_next : ff_ptr_q, wdata, be);
 
 always @(posedge clk) begin
@@ -476,19 +495,25 @@ end
 //----------------------------------------------------------------------------
 // channel engines and register writes
 //----------------------------------------------------------------------------
-localparam [2:0] O_SCSI = 3'd0, O_ENRX = 3'd1, O_ENTX = 3'd2, O_SNDO = 3'd3, O_DSP = 3'd4;
+localparam [2:0] O_SCSI = 3'd0, O_ENRX = 3'd1, O_ENTX = 3'd2, O_SNDO = 3'd3, O_DSP = 3'd4, O_SNDI = 3'd5;
 reg  [2:0] m_owner;     // whose longword is on the memory master
 reg  [2:0] m_n;         // its byte count (Ethernet)
 reg eval_pend;          // a SCSI eval waiting for in-flight word or Start/Stop pre-read
+reg si_eval_pend;       // a Sound-In eval waiting for Start/Stop pre-read
 reg orphan;             // the SCSI / sound client dropped its request before the word finished
 reg o_cancel;           // the sound out channel was RESET while its word was in flight
+reg i_cancel;           // the sound in channel was RESET while its word was in flight
 reg p_cancel;           // the DSP channel was RESET while its byte was in flight
 
 assign dma_ss_ch = m_req ? ((m_owner == O_DSP)  ? C_DSP    :
+                            (m_owner == O_SNDI) ? C_SNDIN  :
                             (m_owner == O_SNDO) ? C_SNDOUT : C_SCSI) :
                    (sc_req && !sc_ack && !sc_err) ? C_SCSI   :
                    (so_req && !so_ack && so_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_SNDOUT :
-                   (dd_req && !dd_ack && dd_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_DSP    : C_SCSI;
+                   (si_req && !si_ack && si_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_SNDIN  :
+                   (dd_req && !dd_ack && dd_avail && !(er_req && !er_ack && !er_err) && !(et_req && !et_ack && !et_err)) ? C_DSP    :
+                   (sc_eval || eval_pend) ? C_SCSI :
+                   (si_eval || si_eval_pend) ? C_SNDIN : C_SCSI;
 
 // the TX frame's bytes left in the longword at Next (Next stays on a
 // longword until the frame's last one)
@@ -509,6 +534,8 @@ always @(posedge clk) begin : engine
 	er_ack <= 1'b0;
 	er_err <= 1'b0;
 	so_ack <= 1'b0;
+	si_ack <= 1'b0;
+	si_blkend <= 1'b0;
 	dd_ack <= 1'b0;
 	dd_blkend <= 1'b0;
 	if (reset) begin
@@ -518,6 +545,7 @@ always @(posedge clk) begin : engine
 		t_next <= 32'd0; t_limit <= 32'd0; t_start <= 32'd0; t_stop <= 32'd0;
 		r_next <= 32'd0; r_limit <= 32'd0; r_start <= 32'd0; r_stop <= 32'd0;
 		o_next <= 32'd0; o_limit <= 32'd0;
+		i_next <= 32'd0; i_limit <= 32'd0;
 		p_next <= 32'd0; p_limit <= 32'd0;
 		en_rx_saved_limit <= 32'd0;
 		er_nibble <= 4'd0;
@@ -528,23 +556,26 @@ always @(posedge clk) begin : engine
 		so_rdata <= 32'd0;
 		dd_rdata <= 8'd0;
 		eval_pend <= 1'b0;
+		si_eval_pend <= 1'b0;
 		orphan <= 1'b0;
 		o_cancel <= 1'b0;
+		i_cancel <= 1'b0;
 		p_cancel <= 1'b0;
 	end
 	else begin
 		//------------------------------------------------------------
 		// the memory master: one longword for one client at a time
-		// (SCSI first, then Ethernet RX, then TX, then sound out, then DSP)
+		// (SCSI first, then Ethernet RX, then TX, then sound out, sound in, DSP)
 		//------------------------------------------------------------
 		if (m_req) begin
 			if ((m_owner == O_SCSI && !sc_req) || (m_owner == O_SNDO && !so_req) ||
-			    (m_owner == O_DSP && !dd_req))
+			    (m_owner == O_SNDI && !si_req) || (m_owner == O_DSP && !dd_req))
 				orphan <= 1'b1;
 			if (m_err || m_ack) begin
 				m_req    <= 1'b0;
 				orphan   <= 1'b0;
 				o_cancel <= 1'b0;
+				i_cancel <= 1'b0;
 				p_cancel <= 1'b0;
 			end
 			if (m_err) begin
@@ -570,6 +601,13 @@ always @(posedge clk) begin : engine
 					// sound out: dma.c:714-718 (the client just sees no data)
 					c_en[C_SNDOUT] <= 1'b0; c_cmp[C_SNDOUT] <= 1'b1; c_bex[C_SNDOUT] <= 1'b1;
 					ev[C_SNDOUT] = 1'b1;
+				end
+				O_SNDI: begin
+					si_ack <= si_req && !orphan;
+					if (!i_cancel) begin
+						c_en[C_SNDIN] <= 1'b0; c_cmp[C_SNDIN] <= 1'b1; c_bex[C_SNDIN] <= 1'b1;
+						ev[C_SNDIN] = 1'b1;
+					end
 				end
 				default: begin
 					// DSP: dma.c:992-996, 1021-1025
@@ -613,6 +651,26 @@ always @(posedge clk) begin : engine
 						end
 						else c_en[C_DSP] <= 1'b0;
 					end
+				end
+				O_SNDI: begin
+					if (si_req && !orphan && !i_cancel) begin
+						si_ack <= 1'b1;
+						i_next <= {i_next[31:2] + 30'd1, 2'b00};
+						if (i_last) begin
+							ev[C_SNDIN] = 1'b1;
+							c_cmp[C_SNDIN] <= 1'b1;
+							if (c_sup[C_SNDIN]) begin
+								c_sup[C_SNDIN] <= 1'b0;
+								i_next  <= ss_dma_start;
+								i_limit <= ss_dma_stop;
+							end
+							else begin
+								c_en[C_SNDIN] <= 1'b0;
+								si_blkend <= 1'b1;
+							end
+						end
+					end
+					else if (si_req) si_ack <= 1'b1;
 				end
 				default: if (so_req && !orphan && !o_cancel) begin
 					// sound out: one frame, then dma_interrupt() on the last
@@ -666,6 +724,14 @@ always @(posedge clk) begin : engine
 			m_addr  <= o_next[31:2];
 			m_be    <= 4'hF;
 			m_wdata <= 32'd0;
+		end
+		else if (si_req && !si_ack && si_avail) begin
+			m_req   <= 1'b1;
+			m_owner <= O_SNDI;
+			m_we    <= 1'b1;
+			m_addr  <= i_next[31:2];
+			m_be    <= 4'hF;
+			m_wdata <= si_wdata;
 		end
 		else if (dd_req && !dd_ack && dd_avail) begin
 			m_req   <= 1'b1;
@@ -734,6 +800,30 @@ always @(posedge clk) begin : engine
 			end
 		end
 
+		if (si_eval)
+			si_eval_pend <= 1'b1;
+		else if (si_eval_pend && !(m_req && m_owner == O_SNDI) && ss_dma_idx_q == C_SNDIN) begin
+			si_eval_pend <= 1'b0;
+			if (c_en[C_SNDIN]) begin
+				if (i_bad) begin
+					c_en[C_SNDIN]  <= 1'b0;
+					c_cmp[C_SNDIN] <= 1'b1;
+					c_bex[C_SNDIN] <= 1'b1;
+					ev[C_SNDIN] = 1'b1;
+				end
+				else if (i_eq) begin
+					ev[C_SNDIN] = 1'b1;
+					c_cmp[C_SNDIN] <= 1'b1;
+					if (c_sup[C_SNDIN]) begin
+						c_sup[C_SNDIN] <= 1'b0;
+						i_next  <= ss_dma_start;
+						i_limit <= ss_dma_stop;
+					end
+					else c_en[C_SNDIN] <= 1'b0;
+				end
+			end
+		end
+
 		//------------------------------------------------------------
 		// register writes (after the engines: RESET wins over a completion)
 		//------------------------------------------------------------
@@ -749,6 +839,8 @@ always @(posedge clk) begin : engine
 					// dma_cancelled); Next stays where the reset found it
 					if (ch == C_SNDOUT && m_req && m_owner == O_SNDO && !m_ack && !m_err)
 						o_cancel <= 1'b1;
+					if (ch == C_SNDIN && m_req && m_owner == O_SNDI && !m_ack && !m_err)
+						i_cancel <= 1'b1;
 					if (ch == C_DSP && m_req && m_owner == O_DSP && !m_ack && !m_err)
 						p_cancel <= 1'b1;
 				end
@@ -782,6 +874,7 @@ always @(posedge clk) begin : engine
 					default: r_stop <= w_merged;
 				endcase
 				C_SNDOUT: if (rsel[0]) o_limit <= w_merged; else o_next <= w_merged;
+				C_SNDIN:  if (rsel[0]) i_limit <= w_merged; else i_next <= w_merged;
 				C_DSP:    if (rsel[0]) p_limit <= w_merged; else p_next <= w_merged;
 				default: ;
 				endcase
@@ -792,6 +885,7 @@ always @(posedge clk) begin : engine
 				C_ENTX:   t_next <= w_merged;
 				C_ENRX:   r_next <= w_merged;
 				C_SNDOUT: o_next <= w_merged;
+				C_SNDIN:  i_next <= w_merged;
 				C_DSP:    p_next <= w_merged;
 				default: ;
 				endcase
