@@ -362,6 +362,20 @@ reg        caps_down;    // ignore typematic repeats when toggling Caps Lock
 reg        key_tgl, mouse_tgl;
 reg        power_pulse, reset_pulse;
 
+// 16-entry keyboard event FIFO (HS 6, Previous kms.c): stores the variable
+// low 16 bits of each keyboard KM packet (upper 16 bits are always 16'h1000).
+// Buffers rapid PS/2 make/break events while KM_RECEIVED ($0200E000 bit 30) is
+// still held by an unread KM packet or KMREG reply instead of dropping keys or
+// raising KM_OVERRUN.  MLAB no_rw_check is silicon-safe because kf_push (only
+// on key_ev) and kf_pop/kf_head consumption (only on !key_ev) are mutually
+// exclusive.
+(* ramstyle = "MLAB, no_rw_check" *) reg [15:0] kfifo [0:15];
+reg  [3:0] kf_wr, kf_rd;
+reg  [4:0] kf_cnt;
+wire       kf_empty = (kf_cnt == 5'd0);
+wire       kf_full  = (kf_cnt == 5'd16);
+wire [15:0] kf_head = kfifo[kf_rd];
+
 assign int_keymouse = st_km[7];          // KM_INT (INT_KEYMOUSE)
 assign nmi          = st_km[4];          // NMI_RECEIVED (INT_NMI)
 assign power_key    = power_pulse;
@@ -389,8 +403,8 @@ wire [15:0] mouse16 = {mouse_field(mouse_dy), ~ps2_mouse[1],
 wire unused_mouse = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:2]};  // overflow, middle, bit 3
 /* verilator lint_on UNUSEDSIGNAL */
 
-// the unread KM message is a keyboard event: a mouse packet waits for it
-wire kbd_event_pending = st_km[6] && kmdata[31:24] == 8'h10;
+// the unread KM message is a keyboard event or queued keys wait: mouse waits
+wire kbd_event_pending = (st_km[6] && kmdata[31:24] == 8'h10) || !kf_empty;
 
 // $0200E004 as it reads after this write (byte-lane merge)
 wire [31:0] data_w = {be[3] ? wdata[31:24] : kms_data[31:24],
@@ -417,6 +431,8 @@ reg        capslock_n, caps_down_n, key_tgl_n, mouse_tgl_n, power_n, reset_req_n
 // the KM message of this cycle (kms_command_out(KMSCMD_KM_RECV, ...))
 reg        post, post_ovr;
 reg [31:0] post_data;
+reg        kf_push, kf_pop, kf_flush;
+reg [15:0] kf_wdata;
 // keyboard event temporaries
 reg  [6:0] kb_mb, kb_mods, kb_kc;
 reg  [1:0] kb_ctrl;
@@ -430,6 +446,8 @@ always_comb begin
 	key_tgl_n   = key_tgl;   mouse_tgl_n = mouse_tgl;
 	power_n     = 1'b0;      reset_req_n = 1'b0;
 	post        = 1'b0;      post_ovr    = 1'b0;      post_data = 32'd0;
+	kf_push     = 1'b0;      kf_pop      = 1'b0;      kf_flush  = 1'b0;
+	kf_wdata    = 16'd0;
 	snd_ctrl_we = 1'b0;      snd_kreset  = 1'b0;      snd_cmd   = 1'b0;
 	kb_mb = 7'd0; kb_mods = 7'd0; kb_kc = 7'd0; kb_ctrl = 2'd0;
 	kb_caps_ev = 1'b0; kb_caps = 1'b0;
@@ -457,6 +475,7 @@ always_comb begin
 						st_km_n = 8'd0; st_cmd_n = 8'd0; cmd_n = 8'd0;
 						kms_data_n = 32'd0; kmdata_n = 32'd0; km_mask_n = 32'd0;
 						snd_kreset = 1'b1;
+						kf_flush = 1'b1;
 					end
 					st_tx_n = wdata[9:8];
 				end
@@ -479,14 +498,17 @@ always_comb begin
 							st_km_n = 8'd0; st_tx_n = 2'd0; st_cmd_n = 8'd0; cmd_n = 8'd0;
 							kms_data_n = 32'd0; kmdata_n = 32'd0; km_mask_n = 32'd0;
 							snd_kreset = 1'b1;
+							kf_flush = 1'b1;
 						end
 					KMSCMD_KMPOLL:
 						km_mask_n = data_w;
 					KMSCMD_KMREG: begin                // km_access
 						post = 1'b1;
 						post_data = KM_NO_RESPONSE;
-						if (data_w[31:24] == 8'h0F)      // KM_CMD_RESET: km_reset
+						if (data_w[31:24] == 8'h0F) begin // KM_CMD_RESET: km_reset
 							km_mask_n = 32'd0;
+							kf_flush = 1'b1;
+						end
 						else if (data_w[31:24] != 8'hEF && data_w[28]) begin
 							if (data_w[31:29] == 3'd7)   // km_version (no no-response)
 								post_data = {8'h20, KMS_REV, 8'h01, data_w[24] ? 8'h02 : 8'h01};
@@ -538,10 +560,29 @@ always_comb begin
 			end
 		end
 		else if ((kb_kc != 0 || kb_mb != 0 || kb_caps_ev) && km_enable && kbd_polled) begin
-			post = 1'b1;
-			post_data = {8'h10, 8'h00, 1'b1, kb_mods | {5'd0, kb_caps, 1'b0},
-			             !ps2_make, kb_kc};
+			kf_wdata = {1'b1, kb_mods | {5'd0, kb_caps, 1'b0}, !ps2_make, kb_kc};
+			if ((({16'h1000, kf_wdata} & KMS_MAGIC_MASK) == KMS_MAGIC_RESET) ||
+			    nmi_magic({16'h1000, kf_wdata})) begin
+				// magic keys act immediately, bypassing the queue
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end else if (!st_km[6] && kf_empty) begin
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end else if (!kf_full) begin
+				kf_push = 1'b1;
+			end else begin
+				// 16-entry queue full: fall back to overrun report
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end
 		end
+	end
+	else if (!st_km[6] && !kf_empty && km_enable && kbd_polled) begin
+		// drain next queued keyboard event as soon as kmdata is free
+		kf_pop = 1'b1;
+		post = 1'b1;
+		post_data = {16'h1000, kf_head};
 	end
 	else if (mouse_ev && !kbd_event_pending) begin
 		// mouse packet (kms_mouse_move / kms_mouse_button)
@@ -581,6 +622,7 @@ always_ff @(posedge clk) begin
 		key_tgl <= ps2_key[10];
 		mouse_tgl <= ps2_mouse[24];
 		power_pulse <= 1'b0; reset_pulse <= 1'b0;
+		kf_wr <= 4'd0; kf_rd <= 4'd0; kf_cnt <= 5'd0;
 		ack <= 1'b0; rdata <= 32'd0;
 	end
 	else begin
@@ -590,6 +632,20 @@ always_ff @(posedge clk) begin
 		capslock <= capslock_n; caps_down <= caps_down_n;
 		key_tgl <= key_tgl_n; mouse_tgl <= mouse_tgl_n;
 		power_pulse <= power_n; reset_pulse <= reset_req_n;
+		if (kf_flush) begin
+			kf_wr <= 4'd0; kf_rd <= 4'd0; kf_cnt <= 5'd0;
+		end else begin
+			if (kf_push) begin
+				kfifo[kf_wr] <= kf_wdata;
+				kf_wr <= kf_wr + 4'd1;
+			end
+			if (kf_pop) kf_rd <= kf_rd + 4'd1;
+			case ({kf_push, kf_pop})
+				2'b10:   kf_cnt <= kf_cnt + 5'd1;
+				2'b01:   kf_cnt <= kf_cnt - 5'd1;
+				default: ;
+			endcase
+		end
 		ack <= stb;
 		if (stb) rdata <= rdata_n;
 	end
