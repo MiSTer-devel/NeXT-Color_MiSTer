@@ -144,6 +144,7 @@ localparam CONF_STR = {
 
 	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
 	"P5O[5],Self test,On,Off;",
+	"P5O[15],DSP memory,24KB,96KB;",
 	"P5-;",
 	"P5SC6,NVRBINRAM,NVRAM;",
 	"P5R[13],Save NVRAM;",
@@ -325,8 +326,8 @@ end
 // cfg_pending ("Changes pending", menumask bit 0): a latched field differs.
 reg [125:0] cfg = 126'd0;
 always @(posedge clk_sys) if (config_reset) cfg <= status[125:0];
-assign cfg_pending = {status[8:3], status[57:55], status[125:121]} !=
-                     {cfg[8:3],    cfg[57:55],    cfg[125:121]};
+assign cfg_pending = {status[8:3], status[15], status[57:55], status[125:121]} !=
+                     {cfg[8:3],    cfg[15],    cfg[57:55],    cfg[125:121]};
 
 // Network interface: OSD order eth0, None, eth1, macvlan, tap0 -> Main's
 // NB_MODE_ 1, 0, 2, 3, 4 (support/next/next_enet.cpp).
@@ -498,6 +499,7 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.ce(1'b1),
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
+	.dsp_ram96(cfg[15]),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),

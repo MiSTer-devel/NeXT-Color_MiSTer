@@ -161,6 +161,7 @@ tc_machine machine
 	.ce(1'b1),
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
+	.dsp_ram96(1'b0),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),

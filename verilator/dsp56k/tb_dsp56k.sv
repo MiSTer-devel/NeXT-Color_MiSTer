@@ -32,7 +32,7 @@ tc_dsp56k #(.CLK_HZ(28500000)) dut (
 	.clk(clk), .reset(reset),
 	.stb(stb), .we(we), .addr2(addr2), .be(be), .wdata(wdata),
 	.rdata(rdata), .ack(ack),
-	.scr2(scr2), .int_dsp(int_dsp),
+	.scr2(scr2), .dsp_ram96(1'b0), .int_dsp(int_dsp),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend));
 

@@ -53,6 +53,7 @@ module tc_machine
 	// installed RAM, sampled by the top while in reset:
 	//   0 = 64 MB (2 x 32)  1 = 128 MB (4 x 32)  2 = 16 MB (2 x 8)  3 = 32 MB (1 x 32)
 	input   [1:0] ram_cfg,
+	input         dsp_ram96,              // 0 = 24 KB (8K words), 1 = 96 KB (32K words) DSP SRAM
 
 	// platform memory beat port
 	output            mem_req,
@@ -706,7 +707,7 @@ tc_dsp56k #(.CLK_HZ(CLK_HZ)) dsp (
 	.stb(io_stb && io_dev == D_DSP && !io_tmc), .we(io_we),
 	.addr2(io_addr[2]), .be(io_be), .wdata(io_wdata),
 	.rdata(dsp_rdata), .ack(dsp_ack),
-	.scr2(scr2), .int_dsp(int_dsp),
+	.scr2(scr2), .dsp_ram96(dsp_ram96), .int_dsp(int_dsp),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend)
 );
