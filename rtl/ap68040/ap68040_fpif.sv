@@ -305,7 +305,7 @@ logic        mv_lsb, mv_rev, mv_st, mv_m1;
 logic  [2:0] slot;
 logic        mvr_wait;         // MVR: the raw read port's set-up cycle
 logic        crr_wait;         // CRR: the control register read's cycle
-logic [95:0] get_q;            // the long words GET returns
+logic        get_from_fm;      // GET reads f_fmrd (MVR) rather than f_dout (DISP)
 logic  [1:0] sv_kind;          // FSAVE frame: 0 NULL, 1 IDLE, 2 UNIMP, 3 BUSY
 logic  [1:0] rs_kind;          // FRESTORE frame, same codes
 
@@ -560,6 +560,14 @@ always_ff @(posedge clk)
 	end
 // synthesis translate_on
 
+// Both f_dout (latched by the FPU through FC_DISP completion) and f_fmrd
+// (held on the raw FP regfile read port across FC_MVR -> FC_GET) remain
+// stable until the subsequent FC_GET micro-ops retire, so a 1-bit source
+// selector (get_from_fm, verified against sim_get_q below) replaces a
+// redundant 64-bit get_q staging register.
+wire [31:0] get_w1 = get_from_fm ? f_fmrd[63:32] : f_dout[63:32];
+wire [31:0] get_w2 = get_from_fm ? (mv_rev ? f_fmrd[95:64] : f_fmrd[31:0]) : f_dout[31:0];
+
 logic [31:0] res_g;            // the result as the hold logic forms it (checked, then unused)
 always_comb begin
 	hold    = 1'b0;
@@ -640,7 +648,7 @@ always_comb begin
 				else if (go && (f_excreq || fx_q)) ;   // pending: the instruction completes
 				else if (!(go && (f_accepted || f_done || f_pdone))) hold = 1'b1;
 			end
-			FC_GET: res_g = (imm[1:0] == 2'd1) ? get_q[63:32] : get_q[31:0];
+			FC_GET: res_g = (imm[1:0] == 2'd1) ? get_w1 : get_w2;
 			FC_END: begin
 				if (sx_v) begin
 					xvec = sx_vec; xfmt = sx_fmt; xnext = 1'b1; xaddr = sx_addr;
@@ -732,7 +740,7 @@ always_comb begin
 				default: res = f_dout[95:64];
 			endcase
 		end
-		FC_GET:  res = (imm[1:0] == 2'd1) ? get_q[63:32] : get_q[31:0];
+		FC_GET:  res = (imm[1:0] == 2'd1) ? get_w1 : get_w2;
 		FC_CRR:  res = f_crrd;
 		FC_LIST: res = ext_q[11] ? ld_q : lst_q;
 		FC_MVR:  res = mv_rev ? f_fmrd[31:0] : f_fmrd[95:64];
@@ -747,11 +755,23 @@ always_comb begin
 	endcase
 end
 // synthesis translate_off
-always_ff @(posedge clk)
+logic [63:0] sim_get_q;
+always_ff @(posedge clk) begin
+	if (!nreset) sim_get_q <= '0;
+	else if (act && sub == FC_DISP && go && ocl == 3'b011 && (f_unimp || f_unsupp || f_done))
+		sim_get_q <= f_dout[63:0];
+	else if (act && sub == FC_MVR && mvr_wait && adv)
+		sim_get_q <= {f_fmrd[63:32], mv_rev ? f_fmrd[95:64] : f_fmrd[31:0]};
+	if (nreset && ex_v && sub == FC_GET &&
+	    res != ((imm[1:0] == 2'd1) ? sim_get_q[63:32] : sim_get_q[31:0])) begin
+		$display("FAIL: fpif GET %h, latched %h (imm %0d)", res, sim_get_q, imm[1:0]);
+		$finish;
+	end
 	if (nreset && ex_v && res_g != res && res_g != 32'd0) begin
 		$display("FAIL: fpif result %h, the gated one %h (sub %0d)", res, res_g, sub);
 		$finish;
 	end
+end
 // synthesis translate_on
 
 //--------------------------------------------------------------------------
@@ -803,7 +823,7 @@ always_ff @(posedge clk) begin
 		go <= 1'b0; done_q <= 1'b0; fx_q <= 1'b0; eaa <= '0; eav <= 1'b0;
 		sx_v <= 1'b0; sx_vec <= '0; sx_fmt <= '0; sx_addr <= '0; sx_kill <= 1'b0;
 		list <= '0; mv_slots <= '0; mv_lsb <= 1'b0; mv_rev <= 1'b0; mv_st <= 1'b0; mv_m1 <= 1'b0;
-		slot <= '0; mvr_wait <= 1'b0; crr_wait <= 1'b0; get_q <= '0;
+		slot <= '0; mvr_wait <= 1'b0; crr_wait <= 1'b0; get_from_fm <= 1'b0;
 		sv_kind <= '0; rs_kind <= '0;
 		f_req <= 1'b0; f_crwe <= 1'b0; f_iawe <= 1'b0; f_bsun <= 1'b0; f_fmwe <= 1'b0; f_rst <= 1'b0;
 		f_fsave_ack <= 1'b0; f_rest_idle <= 1'b0; f_rest_unimp <= 1'b0; f_pendcap <= 1'b0;
@@ -909,8 +929,8 @@ always_ff @(posedge clk) begin
 				end
 				else if (ocl == 3'b011) begin
 					if (f_unimp || f_unsupp || f_done) begin
-						done_q <= 1'b1;
-						get_q  <= f_dout;
+						done_q      <= 1'b1;
+						get_from_fm <= 1'b0;
 					end
 					if (f_unimp) begin
 						sx_v <= 1'b1; sx_vec <= VEC_FLINE; sx_fmt <= 4'd2;
@@ -965,9 +985,9 @@ always_ff @(posedge clk) begin
 					mvr_wait <= 1'b1;
 				end
 				else if (adv) begin
-					get_q    <= mv_rev ? {f_fmrd[31:0], f_fmrd[63:32], f_fmrd[95:64]} : f_fmrd;
-					mvr_wait <= 1'b0;
-					slot     <= slot + 3'd1;
+					get_from_fm <= 1'b1;
+					mvr_wait    <= 1'b0;
+					slot        <= slot + 3'd1;
 				end
 			end
 			FC_MVW: if (adv) begin
