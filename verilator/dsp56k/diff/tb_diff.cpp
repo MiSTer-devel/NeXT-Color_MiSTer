@@ -60,12 +60,21 @@ static void rec_writes() {
     if (R->dsp56k_core__DOT__ext_we_b)  wrs[nwr++] = {3, R->dsp56k_core__DOT__ext_addr_b};
 }
 
+static bool is_excluded_op(uint32_t w) {
+    if (w == 0x000005 || w == 0x000006 || w == 0x000084 || w == 0x000086 || w == 0x000087)
+        return true;
+    uint32_t hi = w >> 16;
+    if ((hi == 0x06 || hi == 0x0a || hi == 0x0b) && ((w >> 11) & 0x1f) == 0x0e) return true;
+    if (hi == 0x07 && !(w & 0x8000)) return true;
+    return false;
+}
+
 static void tick() {
     top->clk = 0; top->eval();
     rec_writes();
+    if (top->perx_rd || top->perx_wr || top->pery_rd || top->pery_wr) per_touch = true;
     top->clk = 1; top->eval();
     clk_count++;
-    if (top->perx_rd || top->perx_wr || top->pery_rd || top->pery_wr) per_touch = true;
 }
 
 static uint32_t ext_c[8192];
@@ -158,14 +167,7 @@ static uint32_t insn_word() {
         } else {
             w = r24() & 0x0fffff;
         }
-        if (w == 0x000005 || w == 0x000006 || w == 0x000084 || w == 0x000086 || w == 0x000087)
-            continue;
-        // known RTL / Previous differences on encodings real code does not use:
-        // DO and the bit jumps with an absolute ea (mode 6: a third word),
-        // MOVEM S,P:ea (Previous maps P writes with A15 like Y, reads not)
-        uint32_t hi = w >> 16;
-        if ((hi == 0x06 || hi == 0x0a || hi == 0x0b) && ((w >> 11) & 0x1f) == 0x0e) continue;
-        if (hi == 0x07 && !(w & 0x8000)) continue;
+        if (is_excluded_op(w)) continue;
         return w;
     }
 }
@@ -232,7 +234,17 @@ static void load_rtl(const Init &in) {
         R->dsp56k_core__DOT__rr[i] = in.r[i];
         R->dsp56k_core__DOT__nn[i] = in.n[i];
         R->dsp56k_core__DOT__mm[i] = in.m[i];
+        R->dsp56k_core__DOT__u_rr__DOT__g_port__BRA__0__KET____DOT__u_ram__DOT__mem[i] = in.r[i];
+        R->dsp56k_core__DOT__u_rr__DOT__g_port__BRA__1__KET____DOT__u_ram__DOT__mem[i] = in.r[i];
+        R->dsp56k_core__DOT__u_rr__DOT__g_port__BRA__2__KET____DOT__u_ram__DOT__mem[i] = in.r[i];
+        R->dsp56k_core__DOT__u_nn__DOT__g_port__BRA__0__KET____DOT__u_ram__DOT__mem[i] = in.n[i];
+        R->dsp56k_core__DOT__u_nn__DOT__g_port__BRA__1__KET____DOT__u_ram__DOT__mem[i] = in.n[i];
+        R->dsp56k_core__DOT__u_mm__DOT__g_port__BRA__0__KET____DOT__u_ram__DOT__mem[i] = in.m[i];
+        R->dsp56k_core__DOT__u_mm__DOT__g_port__BRA__1__KET____DOT__u_ram__DOT__mem[i] = in.m[i];
     }
+    R->dsp56k_core__DOT__u_rr__DOT__init_m = 0xff;
+    R->dsp56k_core__DOT__u_nn__DOT__init_m = 0xff;
+    R->dsp56k_core__DOT__u_mm__DOT__init_m = 0xff;
     R->dsp56k_core__DOT__sr = in.sr;
     for (int i = 0; i < 512; i++) R->dsp56k_core__DOT__u_pint__DOT__mem[i] = in.pint[i];
     for (int i = 0; i < 256; i++) {
@@ -340,6 +352,7 @@ int main(int argc, char **argv) {
             uint64_t rtl_cyc = clk_count - c0 - (k == 0 ? 2 : 0);   // first: + idle and fetch clocks
             uint32_t op = dsp_core.ramint[DSP_SPACE_P][pc_before & 0x1ff];
             if (pc_before >= 0x200) op = ext_c[pc_before & 0x1fff];
+            if (is_excluded_op(op)) { ends_stop++; stop_nocmp = true; break; }
             dsp56k_execute_instruction();
             uint32_t c_cyc = dsp_core.instr_cycle;
             if (per_touch) { ends_per++; stop_nocmp = true; break; }
