@@ -234,49 +234,26 @@ always @(posedge clk) begin
 	nv_rdata <= nvram[nv_addr];
 end
 
+/* verilator lint_off PROCASSINIT */
 //----------------------------------------------------------------------------
-// persistent NVRAM load validation (checksum + magic nibble == 9)
+// persistent NVRAM load validation + default image builder (shared checksum)
+//
+// NeXT NVRAM (HS 12.3, ROM nvram_check) requires byte 0's high nibble to be
+// 4'h9 and bytes 30..31 to hold the non-zero 16-bit one's-complement checksum
+// (with end-around carry) of bytes 0..29.  Because an HPS slot-6 load
+// (nv_in_load) preempts bld_run and suppresses config_reset rebuilds, one
+// 16-bit accumulator (chk_sum) serves both load validation and default builds.
 //----------------------------------------------------------------------------
 
 reg        nv_valid    = 1'b0;
+reg        nv_in_load  = 1'b0;
 reg        nv_magic_ok = 1'b0;
-reg [15:0] nv_chk_sum  = 16'd0;
 reg  [7:0] nv_ck_hi    = 8'd0, nv_ck_lo = 8'd0;
-
-wire [15:0] nv_add = nv_addr[0] ? {8'h00, nv_wdata} : {nv_wdata, 8'h00};
-wire [16:0] nv_s   = {1'b0, nv_chk_sum} + {1'b0, nv_add};
-wire [15:0] nv_f   = nv_s[15:0] + {15'd0, nv_s[16]};
-wire        nv_chk_ok = nv_magic_ok && (~nv_chk_sum != 16'h0000) &&
-                        ({nv_ck_hi, nv_ck_lo} == ~nv_chk_sum);
-
-always @(posedge clk) begin
-	if (!nv_present) begin
-		nv_valid <= 1'b0;
-	end else begin
-		if (nv_load_start) begin
-			nv_magic_ok <= 1'b0;
-			nv_chk_sum  <= 16'd0;
-			nv_ck_hi    <= 8'd0;
-			nv_ck_lo    <= 8'd0;
-		end
-		if (nv_wr) begin
-			if (nv_addr == 6'd0)  nv_magic_ok <= (nv_wdata[7:4] == 4'h9);
-			if (nv_addr < 6'd30)  nv_chk_sum  <= nv_f;
-			if (nv_addr == 6'd30) nv_ck_hi    <= nv_wdata;
-			if (nv_addr == 6'd31) nv_ck_lo    <= nv_wdata;
-		end
-		if (nv_load_done) nv_valid <= nv_chk_ok;
-	end
-end
-
-//----------------------------------------------------------------------------
-// default image builder
-//----------------------------------------------------------------------------
 
 reg        bld_run = 1'b1;        // FPGA configuration builds the image ...
 reg        bld_all = 1'b1;        // ... and clears bank 2 as well
 reg  [5:0] bld_k   = 6'd0;
-reg [15:0] bld_sum = 16'd0;
+reg [15:0] chk_sum = 16'd0;
 
 function automatic [15:0] simm_word(input [1:0] cfg);
 	case (cfg)
@@ -309,16 +286,34 @@ function automatic [7:0] img_byte(input [4:0] k, input [1:0] cfg, input pot, inp
 	end
 endfunction
 
-wire  [7:0] bld_img = img_byte(bld_k[4:0], ram_cfg, pot_on, boot_cmd);
-wire  [7:0] bld_d   = bld_k[5]              ? 8'h00 :
-                      (bld_k[4:0] == 5'd30) ? ~bld_sum[15:8] :
-                      (bld_k[4:0] == 5'd31) ? ~bld_sum[7:0] : bld_img;
-wire [15:0] bld_add = bld_k[0] ? {8'h00, bld_img} : {bld_img, 8'h00};
-wire [16:0] bld_s   = {1'b0, bld_sum} + {1'b0, bld_add};
-wire [15:0] bld_f   = bld_s[15:0] + {15'd0, bld_s[16]};   // end-around carry
+wire  [7:0] bld_img   = img_byte(bld_k[4:0], ram_cfg, pot_on, boot_cmd);
+wire  [7:0] bld_d     = bld_k[5]              ? 8'h00 :
+                        (bld_k[4:0] == 5'd30) ? ~chk_sum[15:8] :
+                        (bld_k[4:0] == 5'd31) ? ~chk_sum[7:0] : bld_img;
+wire  [7:0] chk_byte  = nv_wr ? nv_wdata : bld_img;
+wire        chk_odd   = nv_wr ? nv_addr[0] : bld_k[0];
+wire [15:0] chk_add   = chk_odd ? {8'h00, chk_byte} : {chk_byte, 8'h00};
+wire [16:0] chk_s     = {1'b0, chk_sum} + {1'b0, chk_add};
+wire [15:0] chk_f     = chk_s[15:0] + {15'd0, chk_s[16]};   // end-around carry
+wire        nv_chk_ok = nv_magic_ok && (~chk_sum != 16'h0000) &&
+                        ({nv_ck_hi, nv_ck_lo} == ~chk_sum);
 
 always @(posedge clk) begin
-	if (nv_load_done) begin
+	if (!nv_present) begin
+		nv_valid   <= 1'b0;
+		nv_in_load <= 1'b0;
+	end
+	if (nv_present && nv_load_start) begin
+		nv_in_load  <= 1'b1;
+		nv_magic_ok <= 1'b0;
+		nv_ck_hi    <= 8'd0;
+		nv_ck_lo    <= 8'd0;
+		chk_sum     <= 16'd0;
+		bld_run     <= 1'b0;
+	end
+	else if (nv_present && nv_load_done) begin
+		nv_in_load <= 1'b0;
+		nv_valid   <= nv_chk_ok;
 		if (nv_chk_ok) begin
 			bld_run <= 1'b0;
 			bld_all <= 1'b0;
@@ -327,19 +322,25 @@ always @(posedge clk) begin
 			bld_run <= 1'b1;
 			bld_all <= 1'b1;
 			bld_k   <= 6'd0;
-			bld_sum <= 16'd0;
+			chk_sum <= 16'd0;
 		end
+	end
+	else if (nv_present && nv_wr) begin
+		if (nv_addr == 6'd0)  nv_magic_ok <= (nv_wdata[7:4] == 4'h9);
+		if (nv_addr < 6'd30)  chk_sum     <= chk_f;
+		if (nv_addr == 6'd30) nv_ck_hi    <= nv_wdata;
+		if (nv_addr == 6'd31) nv_ck_lo    <= nv_wdata;
 	end
 	else if (config_reset) begin
 		// rebuild default image unless a valid persisted NVRAM image is mounted
-		if (!(nv_present && nv_valid)) begin
+		if (!(nv_present && (nv_valid || nv_in_load))) begin
 			bld_run <= 1'b1;
 			bld_k   <= 6'd0;
-			bld_sum <= 16'd0;
+			chk_sum <= 16'd0;
 		end
 	end
 	else if (bld_run) begin
-		if (bld_k < 6'd30) bld_sum <= bld_f;
+		if (bld_k < 6'd30) chk_sum <= chk_f;
 		if (bld_k == (bld_all ? 6'd63 : 6'd31)) begin
 			bld_run <= 1'b0;
 			bld_all <= 1'b0;
@@ -400,17 +401,21 @@ wire [7:0] reg_control = {ctl_start, 1'b0, ctl_ar, ctl_alen, 2'b00, ctl_lbe, 1'b
 reg [7:0] rd_val;
 always @(*) begin
 	if (!a_clk) rd_val = ram_q;
-	else case (addr[6:0])
-		7'h20: rd_val = tlatch[31:24];
-		7'h21: rd_val = tlatch[23:16];
-		7'h22: rd_val = tlatch[15:8];
-		7'h23: rd_val = tlatch[7:0];
-		7'h24: rd_val = alarm[31:24];
-		7'h25: rd_val = alarm[23:16];
-		7'h26: rd_val = alarm[15:8];
-		7'h27: rd_val = alarm[7:0];
-		7'h30: rd_val = reg_status;
-		7'h31: rd_val = reg_control;
+	// Valid clock-bank registers live only at $20..$27 (counter/alarm) and
+	// $30..$31 (status/control), all with addr[6] == 0 and addr[3] == 0,
+	// collapsing the 7-bit register read mux to 4 bits {addr[4], addr[2:0]}.
+	else if (addr[6] || addr[3]) rd_val = 8'h00;
+	else case ({addr[4], addr[2:0]})
+		4'h0: rd_val = tlatch[31:24];
+		4'h1: rd_val = tlatch[23:16];
+		4'h2: rd_val = tlatch[15:8];
+		4'h3: rd_val = tlatch[7:0];
+		4'h4: rd_val = alarm[31:24];
+		4'h5: rd_val = alarm[23:16];
+		4'h6: rd_val = alarm[15:8];
+		4'h7: rd_val = alarm[7:0];
+		4'h8: rd_val = reg_status;
+		4'h9: rd_val = reg_control;
 		default: rd_val = 8'h00;
 	endcase
 end
@@ -524,5 +529,6 @@ assign rtc_dout     = dout;
 assign rtc_drive    = drive;
 assign power_int    = st_int;
 assign dbg_last_reg = last_reg;
+/* verilator lint_on PROCASSINIT */
 
 endmodule
