@@ -156,7 +156,8 @@ z8530_scc #(
 	.BRG_SRC_RUNTIME(1),
 	.SHARED_WR2_WR9_B(1),
 	.IP_DATASHEET(1),
-	.TX_DATASHEET(1)
+	.TX_DATASHEET(1),
+	.SINGLE_CLOCK(1)
 ) scc (
 	.clk(clk), .pclk(clk), .sclk(clk),
 	.pclk_en(pclk_en), .sclk_en(pclk_en),
