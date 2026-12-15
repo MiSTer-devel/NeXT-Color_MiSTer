@@ -56,7 +56,15 @@ endmodule
 
 module ap68040_tdp #(
 	parameter int AW = 6,
-	parameter int DW = 22
+	parameter int DW = 22,
+	// Optional specialization flags for read-only / non-colliding callers:
+	//   PORTA_WR = 0 omits Port A's M10K write port when we_a is tied low.
+	//   BYPASS   = 0 omits the 22-bit same-edge write-forwarding registers,
+	//                address comparators, and output muxes when same-cycle
+	//                read-during-write collisions cannot occur (e.g. D-cache
+	//                tag lookups on Port A vs. engine tag updates on Port B).
+	parameter bit PORTA_WR = 1'b1,
+	parameter bit BYPASS   = 1'b1
 )(
 	input  logic          clk,
 	input  logic [AW-1:0] addr_a,
@@ -78,25 +86,49 @@ module ap68040_tdp #(
 	// put three logic levels in front of the users' compares; a compare of
 	// the incoming address would put it behind the address's own logic).
 	(* ramstyle = "M10K, no_rw_check" *) logic [DW-1:0] mem [0:(1<<AW)-1];
-	logic [DW-1:0] qa_r, qb_r, wa_d, wb_d;
-	logic [AW-1:0] ra, rb, wa_q, wb_q;
-	logic          wa_v, wb_v;
-	always_ff @(posedge clk) begin
-		if (we_a) mem[addr_a] <= wd_a;
-		if (we_b) mem[addr_b] <= wd_b;
-		qa_r <= mem[addr_a];
-		qb_r <= mem[addr_b];
-		ra   <= addr_a;
-		rb   <= addr_b;
-		wa_v <= we_a; wa_q <= addr_a; wa_d <= wd_a;
-		wb_v <= we_b; wb_q <= addr_b; wb_d <= wd_b;
-	end
-	// (port B's write wins a same-word collision, as in the old order)
-	assign q_a    = (wb_v && wb_q == ra) ? wb_d : (wa_v && wa_q == ra) ? wa_d : qa_r;
-	assign qa_raw = qa_r;
-	assign qa_bv  = (wb_v && wb_q == ra) || (wa_v && wa_q == ra);
-	assign qa_bd  = (wb_v && wb_q == ra) ? wb_d : wa_d;
-	assign q_b = (wb_v && wb_q == rb) ? wb_d : (wa_v && wa_q == rb) ? wa_d : qb_r;
+	logic [DW-1:0] qa_r, qb_r;
+	generate
+		if (PORTA_WR) begin : g_pwr
+			always_ff @(posedge clk) begin
+				if (we_a) mem[addr_a] <= wd_a;
+				if (we_b) mem[addr_b] <= wd_b;
+				qa_r <= mem[addr_a];
+				qb_r <= mem[addr_b];
+			end
+		end
+		else begin : g_nopwr
+			always_ff @(posedge clk) begin
+				if (we_b) mem[addr_b] <= wd_b;
+				qa_r <= mem[addr_a];
+				qb_r <= mem[addr_b];
+			end
+		end
+
+		if (BYPASS) begin : g_byp
+			logic [DW-1:0] wa_d, wb_d;
+			logic [AW-1:0] ra, rb, wa_q, wb_q;
+			logic          wa_v, wb_v;
+			always_ff @(posedge clk) begin
+				ra   <= addr_a;
+				rb   <= addr_b;
+				wa_v <= PORTA_WR && we_a; wa_q <= addr_a; wa_d <= wd_a;
+				wb_v <= we_b; wb_q <= addr_b; wb_d <= wd_b;
+			end
+			// (port B's write wins a same-word collision, as in the old order)
+			assign q_a    = (wb_v && wb_q == ra) ? wb_d : (PORTA_WR && wa_v && wa_q == ra) ? wa_d : qa_r;
+			assign qa_raw = qa_r;
+			assign qa_bv  = (wb_v && wb_q == ra) || (PORTA_WR && wa_v && wa_q == ra);
+			assign qa_bd  = (wb_v && wb_q == ra) ? wb_d : wa_d;
+			assign q_b    = (wb_v && wb_q == rb) ? wb_d : (PORTA_WR && wa_v && wa_q == rb) ? wa_d : qb_r;
+		end
+		else begin : g_nobyp
+			assign q_a    = qa_r;
+			assign qa_raw = qa_r;
+			assign qa_bv  = 1'b0;
+			assign qa_bd  = '0;
+			assign q_b    = qb_r;
+		end
+	endgenerate
 endmodule
 
 module ap68040_lutram #(
@@ -124,7 +156,7 @@ endmodule
 // register in one cycle: the higher port number wins.
 //--------------------------------------------------------------------------
 module ap68040_rf #(
-	parameter int NR = 5,
+	parameter int NR = 4,
 	parameter int NW = 3              // write ports (2 or 3): the later wins
 )(
 	input  logic        clk,

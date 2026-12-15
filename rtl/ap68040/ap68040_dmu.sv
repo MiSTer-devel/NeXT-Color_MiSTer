@@ -456,7 +456,12 @@ genvar gw;
 generate
 	for (gw = 0; gw < 4; gw++) begin : g_way
 		(* keep *) wire [5:0] la_set_n = la_ag ? dm_va[9:4] : la_alt;
-		ap68040_tdp #(.AW(6), .DW(22)) tag (
+		// Port A is a pure lookup port (we_a = 0; fills, invalidations, and
+		// snoops all write through Port B on non-lookup cycles), so disabling
+		// Port-A write generation and same-edge write-through bypass removes
+		// 4 x 22-bit bypass muxes + address comparators (~98 ALMs) directly
+		// from clk_cpu's critical tag-hit path (tq_a -> xlate -> e_x.hit).
+		ap68040_tdp #(.AW(6), .DW(22), .PORTA_WR(1'b0), .BYPASS(1'b0)) tag (
 			.clk(clk),
 			.addr_a(la_set_n), .we_a(1'b0), .wd_a(22'd0), .q_a(tq_a[gw]),
 			.qa_raw(tq_r[gw]), .qa_bv(), .qa_bd(),
@@ -823,7 +828,69 @@ typedef enum logic [5:0] {
 	E_I_DONE
 } est_t;
 
-est_t        e_st, e_ret, e_sret, e_wret;
+est_t        e_st;
+// Return-state registers for multi-step bus, snoop/push, and table-walk
+// subroutines.  Stored as compact 4-bit / 3-bit binary indices rather than
+// est_t enum variables so Quartus ("State Machine Processing = Auto") does
+// not promote each return register into a separate 15-FF one-hot FSM
+// (~150 Cyclone V ALMs saved with zero impact on hot DC1/DC2 hit paths).
+logic  [3:0] e_ret, e_wret;
+logic  [2:0] e_sret;
+
+function automatic logic [3:0] enc_ret(input est_t s);
+	case (s)
+		E_S_XL:     enc_ret = 4'd1;
+		E_S_ACT:    enc_ret = 4'd2;
+		E_W_PART:   enc_ret = 4'd3;
+		E_M_SCAN:   enc_ret = 4'd4;
+		E_TW_UPD:   enc_ret = 4'd5;
+		E_I_DONE:   enc_ret = 4'd6;
+		E_M_DONE:   enc_ret = 4'd7;
+		E_W_DONE:   enc_ret = 4'd8;
+		E_S_BUSD:   enc_ret = 4'd9;
+		E_FILL_INS: enc_ret = 4'd10;
+		E_TW_DBUS:  enc_ret = 4'd11;
+		E_TW_LKW:   enc_ret = 4'd12;
+		E_TW_UPD_W: enc_ret = 4'd13;
+		default:    enc_ret = 4'd0;
+	endcase
+endfunction
+
+function automatic logic [2:0] enc_sret(input est_t s);
+	logic [3:0] r;
+	r = enc_ret(s);
+	enc_sret = r[2:0];
+endfunction
+
+task automatic goto_ret(input logic [3:0] r);
+	case (r)
+		4'd1:    e_st <= E_S_XL;
+		4'd2:    e_st <= E_S_ACT;
+		4'd3:    e_st <= E_W_PART;
+		4'd4:    e_st <= E_M_SCAN;
+		4'd5:    e_st <= E_TW_UPD;
+		4'd6:    e_st <= E_I_DONE;
+		4'd7:    e_st <= E_M_DONE;
+		4'd8:    e_st <= E_W_DONE;
+		4'd9:    e_st <= E_S_BUSD;
+		4'd10:   e_st <= E_FILL_INS;
+		4'd11:   e_st <= E_TW_DBUS;
+		4'd12:   e_st <= E_TW_LKW;
+		4'd13:   e_st <= E_TW_UPD_W;
+		default: e_st <= E_IDLE;
+	endcase
+endtask
+
+task automatic goto_sret(input logic [2:0] r);
+	case (r)
+		3'd1:    e_st <= E_S_XL;
+		3'd2:    e_st <= E_S_ACT;
+		3'd3:    e_st <= E_W_PART;
+		3'd4:    e_st <= E_M_SCAN;
+		3'd5:    e_st <= E_TW_UPD;
+		default: e_st <= E_IDLE;
+	endcase
+endtask
 logic        e_dc2_done;          // DC2 has its answer (until it advances)
 logic        e_wst_done;          // the WB store is done (until WB advances)
 logic [31:0] e_ldata;
@@ -1099,7 +1166,7 @@ assign dm_hold1 = sn_frz || steal || steal_q || (m1.v && m1_stale) ||
                   (e_st != E_IDLE && e_st != E_W_START &&
                    e_st != E_W_PART && e_st != E_W_DONE &&
                    // (a WB store's own bus write uses no lookup port)
-                   !((e_st == E_BUS || e_st == E_BUS_W) && e_ret == E_W_DONE && !bo.rd && !bo.line));
+                   !((e_st == E_BUS || e_st == E_BUS_W) && e_ret == enc_ret(E_W_DONE) && !bo.rd && !bo.line));
 
 // the table walk's descriptor line in the cache: the hit and its way, from
 // the tags and valid bits read at the walk's set (tw_busy: the valid copy
@@ -1166,7 +1233,7 @@ always_ff @(posedge clk) begin
 		// 4.3: "reset does not invalidate the cache lines"; the valid and
 		// dirty bits have their power-up values from their initial blocks,
 		// and CINVA clears them when the software asks)
-		e_st <= E_IDLE; e_ret <= E_IDLE; e_sret <= E_IDLE; e_wret <= E_IDLE;
+		e_st <= E_IDLE; e_ret <= enc_ret(E_IDLE); e_sret <= enc_sret(E_IDLE); e_wret <= enc_ret(E_IDLE);
 		e_dc2_done <= 1'b0; e_wst_done <= 1'b0;
 		e_ldata <= '0; e_flt <= 1'b0; e_faddr <= '0; e_fssw <= '0;
 		e_part <= 1'b0; e_x <= '0; e_va <= '0; e_n <= '0; e_acc <= '0; e_fromline <= 1'b0; e_fillhit <= 1'b0;
@@ -1401,7 +1468,7 @@ always_ff @(posedge clk) begin
 				bo_rd    <= '0;
 				bo_ingnt <= 1'b0;
 				e_breq   <= 1'b1;
-				e_ret    <= E_W_DONE;
+				e_ret    <= enc_ret(E_W_DONE);
 				e_st     <= E_BUS_W;
 			end
 			else if (wb_slow)
@@ -1421,7 +1488,7 @@ always_ff @(posedge clk) begin
 				e_st   <= E_S_START;
 			end
 			else if (iw_req && !iw_done) begin
-				e_ret <= E_I_DONE;
+				e_ret <= enc_ret(E_I_DONE);
 				e_st  <= E_TW_START;
 			end
 		end
@@ -1540,7 +1607,7 @@ always_ff @(posedge clk) begin
 				tw_pt <= 1'b0; tw_i <= 1'b0;
 				tw_upd <= atc_hit;          // a first write: the entry's M
 				tw_hw  <= atc_hv;           // (its way: the install rewrites it)
-				e_ret <= E_S_XL;            // look up again after the walk
+				e_ret <= enc_ret(E_S_XL);   // look up again after the walk
 				e_st  <= E_TW_START;
 			end
 			else begin
@@ -1621,7 +1688,7 @@ always_ff @(posedge clk) begin
 					f_set  <= e_va[9:4];
 					f_tag  <= e_x.pa[31:10];
 					f_way  <= victim(lve_q, rrc);
-					e_sret <= E_S_XL;
+					e_sret <= enc_sret(E_S_XL);
 					e_st   <= E_FILL;
 				end
 				else e_st <= E_S_NEXT;
@@ -1645,7 +1712,7 @@ always_ff @(posedge clk) begin
 				f_set  <= e_va[9:4];
 				f_tag  <= e_x.pa[31:10];
 				f_way  <= victim(lve_q, rrc);
-				e_sret <= E_S_XL;
+				e_sret <= enc_sret(E_S_XL);
 				e_st   <= E_FILL;
 			end
 			else if (rd) begin
@@ -1660,7 +1727,7 @@ always_ff @(posedge clk) begin
 					f_way  <= e_x.way;
 					pv_lock <= m2.r.lock;
 					pv_for  <= 2'd0;
-					e_sret <= E_S_ACT;
+					e_sret <= enc_sret(E_S_ACT);
 					e_x.hit <= 1'b0;
 					e_st   <= E_PUSHV;
 				end
@@ -1683,7 +1750,7 @@ always_ff @(posedge clk) begin
 					bo.tln   <= 2'd0;
 					bo_pa    <= move16 ? {e_x.pa[31:4], 4'd0} : e_x.pa;
 					bo_left  <= move16 ? 3'd4 : e_n;
-					e_ret    <= E_S_BUSD;
+					e_ret    <= enc_ret(E_S_BUSD);
 					e_st     <= E_BUS;
 				end
 			end
@@ -1792,7 +1859,7 @@ always_ff @(posedge clk) begin
 				pv_lock <= m4.r.lock;
 				pv_for  <= 2'd1;
 				e_x.hit <= 1'b0;
-				e_sret  <= E_W_PART;
+				e_sret  <= enc_sret(E_W_PART);
 				e_st    <= E_PUSHV;
 			end
 			else begin
@@ -1826,7 +1893,7 @@ always_ff @(posedge clk) begin
 				bo_left  <= (m4.r.msz == SZ_Q) ? 3'd4 : e_n;
 				bo_wd    <= e_acc;
 				bo_line  <= mv_line;
-				e_ret    <= E_W_DONE;
+				e_ret    <= enc_ret(E_W_DONE);
 				e_st     <= E_BUS;
 			end
 			end
@@ -1934,7 +2001,7 @@ always_ff @(posedge clk) begin
 					tw_va <= mt_addr; tw_s <= mt_fc[2]; tw_wr <= mt_wr;
 					tw_pt <= 1'b1; tw_i <= isp;
 					tw_upd <= 1'b0;              // (the page's entry was just discarded)
-					e_ret <= E_M_DONE;
+					e_ret <= enc_ret(E_M_DONE);
 					e_st  <= E_TW_START;
 				end
 			end
@@ -1966,7 +2033,7 @@ always_ff @(posedge clk) begin
 				f_way   <= w;
 				pv_lock <= 1'b0;
 				pv_for  <= 2'd2;
-				e_sret  <= E_M_SCAN;         // reread the set's tags after
+				e_sret  <= enc_sret(E_M_SCAN);   // reread the set's tags after
 				e_st    <= E_PUSHV;
 			end
 			else begin
@@ -2042,7 +2109,7 @@ always_ff @(posedge clk) begin
 			bo.ack <= 2'd0; bo.tln <= f_way;
 			bo_pa   <= {f_tag, f_set, e_va[3:2], 2'b00};
 			bo_left <= 3'd4;
-			e_ret   <= E_FILL_INS;
+			e_ret   <= enc_ret(E_FILL_INS);
 			e_st    <= E_BUS;
 		end
 		E_FILL_INS: begin
@@ -2095,13 +2162,13 @@ always_ff @(posedge clk) begin
 				e_st       <= (m2.r.mem != M_ST) ? E_S_ACT : E_S_NEXT;
 			end
 			else if (pv_v) e_st <= E_PUSHV_B;
-			else if (m2.r.mem == M_LD && e_sret == E_S_XL) begin
+			else if (m2.r.mem == M_LD && e_sret == enc_sret(E_S_XL)) begin
 				// a load's own fill: its operand from the line just read
 				// (still in bo_line), not a second lookup of that line
 				e_fillhit <= 1'b1;
 				e_st      <= E_S_ACT;
 			end
-			else e_st <= e_sret;
+			else goto_sret(e_sret);
 		end
 
 		//==============================================================
@@ -2125,14 +2192,14 @@ always_ff @(posedge clk) begin
 				pv_tln   <= f_way;
 				e_st     <= E_PUSHV_B;
 			end
-			else e_st <= e_sret;
+			else goto_sret(e_sret);
 			vp_set = f_set; vp_wm[f_way] = 1'b1;
 			vp_lwe = 1'b1; vp_lv = 1'b0; vp_dwe = 1'b1; vp_dv = 1'b0;
 		end
 		E_PUSHV_B: if (!pv_v) begin
 			// a snoop (SC = 10 read) took the buffered victim while frozen
 			// here: pushing pv_line would write a stale copy over memory
-			e_st <= e_sret;
+			goto_sret(e_sret);
 		end
 		else begin
 			// (LOCK on a push inside a locked sequence, 4.6.2)
@@ -2143,7 +2210,7 @@ always_ff @(posedge clk) begin
 			bo_left <= 3'd4;
 			bo_line <= pv_line;
 			pv_v    <= 1'b0;
-			e_ret   <= e_sret;
+			e_ret   <= {1'b0, e_sret};
 			e_st    <= E_BUS;
 		end
 
@@ -2160,7 +2227,7 @@ always_ff @(posedge clk) begin
 			if (bo_cancel) begin
 				// a snoop invalidated the line this push carries
 				bo_cancel <= 1'b0;
-				e_st      <= e_ret;
+				goto_ret(e_ret);
 			end
 			else begin
 				e_breq <= 1'b1;
@@ -2172,13 +2239,13 @@ always_ff @(posedge clk) begin
 				// not on the bus yet (the snooped master has it): dropped
 				bo_cancel <= 1'b0;
 				e_breq    <= 1'b0;
-				e_st      <= e_ret;
+				goto_ret(e_ret);
 			end
 			else if (b_gnt) begin
 				e_breq <= 1'b0;
 				bo_pn  <= bo_np;
 				bo_ingnt <= 1'b1;
-				if (e_ret == E_W_DONE && !bo.rd && !bo.line && bo.ack == 2'd0 && !bo.lock &&
+				if (e_ret == enc_ret(E_W_DONE) && !bo.rd && !bo.line && bo.ack == 2'd0 && !bo.lock &&
 				    bo_left == bo_np && ps_pg(bo_pa[31:24])) begin
 					// a posted store, its last piece: the BIU has latched it,
 					// the store is done (its done is swallowed by bo_post)
@@ -2191,7 +2258,7 @@ always_ff @(posedge clk) begin
 						e_wst_done <= 1'b1;
 						e_st       <= E_IDLE;
 					end
-					else e_st <= e_ret;
+					else goto_ret(e_ret);
 				end
 			end
 			// (granted, then retried with the bus given up: the BIU drops
@@ -2221,15 +2288,15 @@ always_ff @(posedge clk) begin
 					else begin pbe_r <= 1'b1; pbe_a <= bo_pa; end
 				end
 				else bo_err <= 1'b1;
-				e_st   <= e_ret;
+				goto_ret(e_ret);
 			end
 			else if (b_done_e) begin
-				if (bo.line || bo.ack != 2'd0) e_st <= e_ret;
+				if (bo.line || bo.ack != 2'd0) goto_ret(e_ret);
 				else begin
 					if (!bo.rd) bo_wd <= bo_wd << (8 * bo_pn);
 					bo_pa   <= bo_pa + {29'd0, bo_pn};
 					bo_left <= bo_left - bo_pn;
-					if (bo_left == bo_pn) e_st <= e_ret;
+					if (bo_left == bo_pn) goto_ret(e_ret);
 					else e_breq <= 1'b1;
 				end
 			end
@@ -2280,7 +2347,7 @@ always_ff @(posedge clk) begin
 				bo_pa   <= tw_da;
 				bo_left <= 3'd4;
 				e_wret  <= e_ret;
-				e_ret   <= E_TW_DBUS;
+				e_ret   <= enc_ret(E_TW_DBUS);
 				e_st    <= E_BUS;
 			end
 		end
@@ -2357,26 +2424,27 @@ always_ff @(posedge clk) begin
 			logic page, sv, setm, needu, lk, h;
 			logic [1:0] w;
 			logic [31:0] nd;
-			est_t caller;
 			page  = (tw_lvl == TW_PAGE || tw_lvl == TW_IND);
 			sv    = page && tw_d[7] && !tw_s;
 			setm  = page && tw_wr && !tw_wp && !sv && !tw_d[4];
 			needu = !tw_d[3];
 			lk    = needu && !setm;
 			nd    = tw_d | 32'h8 | (setm ? 32'h10 : 32'h0);
-			// (back from the push: e_ret is this state, the caller in e_wret)
-			caller = (e_ret == E_TW_UPD) ? e_wret : e_ret;
 			h = tw_hhq; w = tw_hwq;           // (registered the cycle before, lv_ra: tw_da)
 			if (!tw_hvq) ;                    // (a snoop had the set: the compare registers now)
 			else begin
-			e_wret <= caller;
+			// Back from E_PUSHV: e_ret holds E_TW_UPD and the original caller
+			// is preserved in e_wret.  Evaluated inline (without a local est_t
+			// variable inside always_ff) so Quartus does not infer an extra
+			// one-hot state register for the temporary.
+			e_wret <= (e_ret == enc_ret(E_TW_UPD)) ? e_wret : e_ret;
 			if (h && ld_q[w]) begin
 				// a dirty copy: pushed (E_PUSHV invalidates it), then back here
 				f_set   <= tw_da[9:4];
 				f_way   <= w;
 				pv_lock <= lk;
 				pv_for  <= 2'd3;
-				e_sret  <= E_TW_UPD;
+				e_sret  <= enc_sret(E_TW_UPD);
 				e_st    <= E_PUSHV;
 			end
 			else begin
@@ -2394,7 +2462,7 @@ always_ff @(posedge clk) begin
 				if (lk) begin
 					bo.rd   <= 1'b1;
 					bo.lock <= 1'b1; bo.locke <= 1'b0;
-					e_ret   <= E_TW_LKW;
+					e_ret   <= enc_ret(E_TW_LKW);
 				end
 				else begin
 					tw_d  <= nd;
@@ -2402,7 +2470,7 @@ always_ff @(posedge clk) begin
 					bo.rd   <= 1'b0;
 					bo.lock <= 1'b0; bo.locke <= 1'b0;
 					bo_wd   <= nd;
-					e_ret   <= E_TW_UPD_W;
+					e_ret   <= enc_ret(E_TW_UPD_W);
 				end
 			end
 			end
@@ -2425,7 +2493,7 @@ always_ff @(posedge clk) begin
 				bo_pa   <= tw_da;
 				bo_left <= 3'd4;
 				bo_wd   <= nd;
-				e_ret   <= E_TW_UPD_W;
+				e_ret   <= enc_ret(E_TW_UPD_W);
 				e_st    <= E_BUS;
 			end
 		end
@@ -2487,7 +2555,7 @@ always_ff @(posedge clk) begin
 				              tw_pd[4], 1'b0, tw_wp, 1'b0, 1'b1});
 			end
 			steal <= 1'b0;
-			e_st  <= e_ret;
+			goto_ret(e_ret);
 		end
 		E_I_DONE: begin
 			iw_done <= 1'b1;
@@ -2685,7 +2753,7 @@ assign tw_busy = (e_st == E_TW_START) || (e_st == E_TW_DESC) || (e_st == E_TW_DE
                  (e_st == E_TW_UPD) || (e_st == E_TW_LKW) || (e_st == E_TW_UPD_W) ||
                  (e_st == E_TW_DONE) ||
                  ((e_st == E_BUS || e_st == E_BUS_W) &&
-                  (e_ret == E_TW_DBUS || e_ret == E_TW_LKW || e_ret == E_TW_UPD_W));
+                  (e_ret == enc_ret(E_TW_DBUS) || e_ret == enc_ret(E_TW_LKW) || e_ret == enc_ret(E_TW_UPD_W)));
 
 // DC2 answer
 // once the engine has taken the DC2 uop, only its completion releases it
