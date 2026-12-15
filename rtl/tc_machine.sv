@@ -742,18 +742,19 @@ tc_scc #(.CLK_HZ(CLK_HZ)) scc (
 // always fitted (a 2.88 MB drive: 720K, 1.44M and 2.88M images); its
 // sector data moves through the SCSI DMA channel (tc_scsi flp_*) while
 // CTRL_82077 selects it.
-// The controller has next_system's 16-bit port (addr[3:1] word, be[1] the
-// even byte).  This bus is 32-bit with byte +n on lane 3 - (n & 3), so an
-// access is presented as its upper half (+0,+1: lanes 3,2), then its lower
-// half (+2,+3: lanes 1,0), one clock each, only for halves with enabled
-// lanes -- a FIFO read (+5) then pops once, as a byte access must.
+// The 82077AA controller ($02014100..+9) exposes next_system's 16-bit word
+// port (addr[3:1] word, be[1] even byte, be[0] odd byte), whereas tc_machine's
+// I/O bus is 32-bit big-endian (byte +n on lane 3 - (n & 3)) and holds
+// io_addr / io_we / io_wdata stable until flp_ack.  Presenting enabled byte
+// lanes one byte per clock via fc_rem pops the data FIFO (+5) once per byte
+// read and lets next_floppy decode a single active byte lane at a time
+// (eliminating ~300 ALMs of duplicated 2-lane register/command write logic).
 wire [15:0] fc_rdata;
-reg   [1:0] fc_st;                // 0 idle, 1 upper half, 2 lower half
-reg         fc_we;
-reg   [3:0] fc_be;
-reg   [1:0] fc_a;                 // io_addr[3:2]: the longword at +0, +4, +8
-reg  [31:0] fc_wd;
-wire        fc_lo = (fc_st == 2'd2);
+reg   [3:0] fc_rem;               // remaining big-endian byte lanes [3:0]
+wire  [1:0] fc_lane     = fc_rem[3] ? 2'd0 : fc_rem[2] ? 2'd1 : fc_rem[1] ? 2'd2 : 2'd3;
+wire  [3:0] fc_mask     = 4'b1000 >> fc_lane;
+wire  [3:0] fc_next_rem = fc_rem & ~fc_mask;
+wire        fc_lo       = fc_lane[1];
 
 // next_floppy takes a mount only outside its reset (its medium block is the
 // else-branch of `if (reset)`), and a mount can arrive while the machine is
@@ -775,9 +776,9 @@ wire        fm_go = fm_pend && !dev_rst;
 
 next_floppy #(.CLK_HZ(CLK_HZ), .RSV3(8'h03), .RSV6(8'hC0)) floppy (
 	.clk(clk), .reset(dev_rst),
-	.sel(fc_st != 2'd0), .addr({fc_a, fc_lo, 1'b0}), .we(fc_we),
-	.be(fc_lo ? fc_be[1:0] : fc_be[3:2]),
-	.wdata(fc_lo ? fc_wd[15:0] : fc_wd[31:16]),
+	.sel(fc_rem != 4'b0000), .addr({io_addr[3:2], fc_lo, 1'b0}), .we(io_we),
+	.be(fc_lane[0] ? 2'b01 : 2'b10),
+	.wdata(fc_lo ? io_wdata[15:0] : io_wdata[31:16]),
 	.rdata(fc_rdata),
 	.int_floppy(int_floppy), .flp_select(flp_select),
 	.mo_gpo(1'b0),                // no optical drive on a NeXTstation
@@ -795,23 +796,22 @@ reg        zero_ack;
 always @(posedge clk) begin
 	flp_ack  <= 0;
 	zero_ack <= io_stb && io_dev == D_ZERO && !io_tmc;
-	case (fc_st)
-	2'd0: if (io_stb && io_dev == D_FLP && !io_tmc) begin
-		fc_we <= io_we; fc_be <= io_be; fc_a <= io_addr[3:2]; fc_wd <= io_wdata;
-		flp_rdata <= 32'd0;
-		fc_st <= (io_be[3:2] != 2'b00) ? 2'd1 : 2'd2;
+	if (fc_rem == 4'b0000) begin
+		if (io_stb && io_dev == D_FLP && !io_tmc) begin
+			flp_rdata <= 32'd0;
+			fc_rem <= (io_be != 4'b0000) ? io_be : 4'b1000;
+		end
+	end else begin
+		case (fc_lane)
+		2'd0: flp_rdata[31:24] <= fc_rdata[15:8];
+		2'd1: flp_rdata[23:16] <= fc_rdata[7:0];
+		2'd2: flp_rdata[15:8]  <= fc_rdata[15:8];
+		default: flp_rdata[7:0] <= fc_rdata[7:0];
+		endcase
+		fc_rem <= fc_next_rem;
+		if (fc_next_rem == 4'b0000) flp_ack <= 1;
 	end
-	2'd1: begin
-		flp_rdata[31:16] <= fc_rdata;
-		if (fc_be[1:0] != 2'b00) fc_st <= 2'd2;
-		else begin fc_st <= 2'd0; flp_ack <= 1; end
-	end
-	default: begin
-		flp_rdata[15:0] <= fc_rdata;
-		fc_st <= 2'd0; flp_ack <= 1;
-	end
-	endcase
-	if (dev_rst) fc_st <= 2'd0;
+	if (dev_rst) fc_rem <= 4'b0000;
 end
 
 wire        io_ack   = tmc_ack | scr_ack | intc_ack | tim_ack | dac_ack | kms_ack |
