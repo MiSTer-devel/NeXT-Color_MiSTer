@@ -364,7 +364,9 @@ always@(posedge clk_sys) begin
 	sl_r <= FB_EN ? 2'b00 : scanlines;
 
 `ifndef MISTER_DEBUG_NOHDMI
+`ifndef MISTER_DISABLE_SHADOWMASK
 	shadowmask_wr <= 0;
+`endif
 `endif
 
 	if(~io_uio) begin
@@ -402,7 +404,9 @@ always@(posedge clk_sys) begin
 			if(io_din[7:0] == 'h2B) io_dout_sys <= {fb_en, sl_r, 4'b0111};
 `endif
 			if(io_din[7:0] == 'h2F) io_dout_sys <= 1;
+`ifndef MISTER_DISABLE_SHADOWMASK
 			if(io_din[7:0] == 'h3E) io_dout_sys <= 1;
+`endif
 `ifndef MISTER_DEBUG_NOHDMI
 			if(io_din[7:0] == 'h40) io_dout_sys <= fb_crc;
 `endif
@@ -500,7 +504,9 @@ always@(posedge clk_sys) begin
 				endcase
 			end
 `ifndef MISTER_DEBUG_NOHDMI
+`ifndef MISTER_DISABLE_SHADOWMASK
 			if(cmd == 'h3E) {shadowmask_wr,shadowmask_data} <= {1'b1, io_din};
+`endif
 			if(cmd == 'h40) begin
 				case(cnt[3:0])
 					0: io_dout_sys <= {arxy, arx};
@@ -1152,7 +1158,7 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 
 	wire [23:0] hdmi_data_mask;
 	wire        hdmi_de_mask, hdmi_vs_mask, hdmi_hs_mask;
-
+`ifndef MISTER_DISABLE_SHADOWMASK
 	reg [15:0] shadowmask_data;
 	reg        shadowmask_wr = 0;
 
@@ -1176,6 +1182,12 @@ cyclonev_hps_interface_peripheral_i2c hdmi_i2c
 		.vs_out(hdmi_vs_mask),
 		.de_out(hdmi_de_mask)
 	);
+`else
+	assign hdmi_data_mask = dis_output ? 24'd0 : hdmi_data;
+	assign hdmi_hs_mask   = hdmi_hs;
+	assign hdmi_vs_mask   = hdmi_vs;
+	assign hdmi_de_mask   = hdmi_de;
+`endif
 
 	wire [23:0] hdmi_data_osd;
 	wire        hdmi_de_osd, hdmi_vs_osd, hdmi_hs_osd;
