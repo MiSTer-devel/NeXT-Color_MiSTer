@@ -61,7 +61,7 @@ module next_enet_bridge #(parameter CLK_HZ = 100000000)
 	output reg        m_req,
 	output reg        m_we,
 	output reg [28:0] m_addr,       // 64-bit word address
-	output reg [63:0] m_wdata,
+	output     [63:0] m_wdata,
 	input      [63:0] m_rdata,
 	input             m_ack
 );
@@ -81,8 +81,10 @@ localparam [63:0] MAGIC = 64'h4E58544554483032;  // "NXTETH02": NET_MODE is vali
 
 // poll the RX write pointer roughly every 50 microseconds (lower RX latency)
 localparam POLL = CLK_HZ / 1000000 * 50;
-reg [$clog2(POLL)-1:0] pollcnt;
-wire poll_tick = (pollcnt == POLL-1);
+localparam PW = $clog2(POLL);
+localparam integer POLL_M1 = POLL - 1;
+reg [PW-1:0] pollcnt;
+wire poll_tick = (pollcnt == POLL_M1[PW-1:0]);
 
 localparam S_OFF        = 5'd0,
 	       S_INIT_CLEAR = 5'd1,
@@ -110,17 +112,22 @@ localparam S_OFF        = 5'd0,
 
 reg [4:0] st, ret;
 
-reg [63:0] tx_wptr, rx_wptr, rx_rptr;
+reg [63:0] tx_wptr, rx_rptr;
 reg [10:0] pos;                  // byte position within the frame
 reg  [2:0] lane;
 reg [63:0] pack;
 reg [10:0] cur_len;
 reg [47:0] mac_last;
 reg        mac_dirty;
-reg        op_we;
-reg [63:0] op_rdata;
 reg        drop_seen;
 reg        disable_pending;
+
+// Unified 64-bit DDR3 staging/shift register: holds outgoing write words
+// (ddr_op with we=1 -> m_wdata), captures incoming DDR3 read words in S_WAIT
+// (polling rx_wptr, reading slot headers, and fetching RX payload beats), and
+// shifts RX bytes out right-to-left during S_RX_STREAM (saving 192 FFs vs
+// separate m_wdata, op_rdata, and rx_wptr registers and an 8:1 lane mux).
+assign m_wdata = pack;
 
 // one DDR3 op with return state
 task automatic ddr_op;
@@ -132,8 +139,7 @@ task automatic ddr_op;
 		m_req <= 1;
 		m_we <= we;
 		m_addr <= a;
-		m_wdata <= d;
-		op_we <= we;
+		if (we) pack <= d;
 		ret <= nxt;
 		st <= S_WAIT;
 	end
@@ -153,20 +159,20 @@ always @(posedge clk) begin
 		// deciding whether networking is enabled for this one.
 		st <= S_INIT_CLEAR;
 		m_req <= 0;
+		m_we <= 0;
+		m_addr <= 0;
 		tx_wptr <= 0;
-		rx_wptr <= 0;
 		rx_rptr <= 0;
 		pollcnt <= 0;
+		pack <= 0;
 		mac_last <= 0;
 		mac_dirty <= 0;
 		btx_addr <= 0;
-		op_we <= 0;
-		op_rdata <= 0;
 		drop_seen <= 0;
 		disable_pending <= 0;
 	end
 	else begin
-		pollcnt <= poll_tick ? 1'd0 : pollcnt + 1'd1;
+		pollcnt <= poll_tick ? {PW{1'b0}} : pollcnt + 1'd1;
 		if (guest_mac != mac_last) mac_dirty <= 1;
 		if (!btx_req) drop_seen <= 0;
 		if (!enable && st != S_OFF) disable_pending <= 1;
@@ -182,7 +188,6 @@ always @(posedge clk) begin
 			end
 			if (enable) begin
 				tx_wptr <= 0;
-				rx_wptr <= 0;
 				rx_rptr <= 0;
 				pollcnt <= 0;
 				mac_dirty <= 0;
@@ -196,7 +201,6 @@ always @(posedge clk) begin
 		// so neither side can consume stale DDR contents after a reset.
 		S_INIT_CLEAR: begin
 			tx_wptr <= 0;
-			rx_wptr <= 0;
 			rx_rptr <= 0;
 			pollcnt <= 0;
 			ddr_op(1, A_MAGIC, 64'd0, S_INIT_TXPTR);
@@ -252,7 +256,7 @@ always @(posedge clk) begin
 			end
 		end
 		S_TX_WRITE: begin
-			ddr_op(1, tx_slot_base + 29'd1 + {23'd0, pos[10:3]}, pack,
+			ddr_op(1, tx_slot_base + 29'd1 + {21'd0, pos[10:3]}, pack,
 			       (pos + 11'd1 >= cur_len) ? S_TX_HDR : S_TX_PACK);
 		end
 		S_TX_PACK: begin
@@ -275,15 +279,14 @@ always @(posedge clk) begin
 		// receive
 		//------------------------------------------------------------
 		S_RX_POLL: begin
-			rx_wptr <= op_rdata;
-			if (op_rdata != rx_rptr && brx_ready)
+			if (pack != rx_rptr && brx_ready)
 				ddr_op(0, rx_slot_base, 64'd0, S_RX_HDR);
 			else st <= S_IDLE;
 		end
 		S_RX_HDR: begin
-			cur_len <= op_rdata[10:0];
+			cur_len <= pack[10:0];
 			pos <= 0;
-			if (op_rdata[10:0] == 0 || op_rdata[10:0] > 11'd1600) begin
+			if (pack[10:0] == 0 || pack[10:0] > 11'd1600) begin
 				// nonsense length: drop the slot
 				st <= S_RX_RPTR;
 			end
@@ -293,21 +296,21 @@ always @(posedge clk) begin
 			end
 			else begin
 				brx_start <= 1;
-				brx_len <= op_rdata[10:0];
+				brx_len <= pack[10:0];
 				ddr_op(0, rx_slot_base + 29'd1, 64'd0, S_RX_READ);
 			end
 		end
 		S_RX_READ: begin
-			pack <= op_rdata;
 			lane <= 0;
 			st <= S_RX_STREAM;
 		end
 		S_RX_STREAM: begin
 			brx_valid <= 1;
-			brx_data <= pack[{lane, 3'b000} +: 8];
+			brx_data <= pack[7:0];
+			pack <= {8'h00, pack[63:8]};
 			if (pos + 11'd1 >= cur_len) st <= S_RX_RPTR;
 			else if (lane == 3'd7)
-				ddr_op(0, rx_slot_base + 29'd1 + {23'd0, pos[10:3]} + 29'd1, 64'd0, S_RX_READ);
+				ddr_op(0, rx_slot_base + 29'd2 + {21'd0, pos[10:3]}, 64'd0, S_RX_READ);
 			else lane <= lane + 1'd1;
 			pos <= pos + 1'd1;
 		end
@@ -324,7 +327,7 @@ always @(posedge clk) begin
 
 		S_WAIT: if (m_ack) begin
 			m_req <= 0;
-			if (!op_we) op_rdata <= m_rdata;
+			if (!m_we) pack <= m_rdata;
 			st <= ret;
 		end
 
