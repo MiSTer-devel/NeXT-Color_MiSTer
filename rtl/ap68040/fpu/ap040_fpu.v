@@ -381,21 +381,23 @@ reg        r_unimp;         // memory-source software op using normal converter
 reg        r_resume;        // normalized BUSY operands bypass datatype retraps
 reg  [2:0] r_stag;          // source tag retained while that conversion runs
 reg  [6:0] r_op;
-reg [95:0] r_din;
 // the memory operand's significand in the working format, by r_fmt: one
 // bus (and one negator, of the integer left-aligned: the same bits as a
-// byte or word negated in place) for every unpack of r_din into a_m.  A
-// single or double's integer bit is its exponent's: set for a normal
-// number, clear for zero, a denormal, infinity and a NaN
-wire [31:0] unp_i  = (r_fmt == 3'd0) ? r_din[95:64] :
-                     (r_fmt == 3'd4) ? {r_din[95:80], 16'd0} : {r_din[95:88], 24'd0};
-wire [31:0] unp_im = r_din[95] ? (32'd0 - unp_i) : unp_i;
-wire        unp_hs = (r_din[94:87] != 8'd0) && (r_din[94:87] != 8'hFF);
-wire        unp_hd = (r_din[94:84] != 11'd0) && (r_din[94:84] != 11'h7FF);
-wire [63:0] unp_m  = (r_fmt == 3'd1) ? {unp_hs, r_din[86:64], 40'd0} :
-                     (r_fmt == 3'd5) ? {unp_hd, r_din[83:32], 11'd0} :
+// byte or word negated in place) for every unpack of din into a_m.  fpif
+// holds f_din (din) stable from F_IDLE dispatch through the end of F_SRC
+// (asserted against sim_rdin in simulation), avoiding a duplicate 96-bit
+// r_din staging register in the FPU.  A single or double's integer bit is
+// its exponent's: set for a normal number, clear for zero, a denormal,
+// infinity and a NaN
+wire [31:0] unp_i  = (r_fmt == 3'd0) ? din[95:64] :
+                     (r_fmt == 3'd4) ? {din[95:80], 16'd0} : {din[95:88], 24'd0};
+wire [31:0] unp_im = din[95] ? (32'd0 - unp_i) : unp_i;
+wire        unp_hs = (din[94:87] != 8'd0) && (din[94:87] != 8'hFF);
+wire        unp_hd = (din[94:84] != 11'd0) && (din[94:84] != 11'h7FF);
+wire [63:0] unp_m  = (r_fmt == 3'd1) ? {unp_hs, din[86:64], 40'd0} :
+                     (r_fmt == 3'd5) ? {unp_hd, din[83:32], 11'd0} :
                      (r_fmt == 3'd0 || r_fmt == 3'd4 || r_fmt == 3'd6) ? {unp_im, 32'd0} :
-                     r_din[63:0];
+                     din[63:0];
 
 // operand/result in working format
 reg         a_s;
@@ -421,7 +423,8 @@ reg  [68:0] srem;             // sqrt remainder
 reg  [65:0] srad;             // sqrt radicand feed (its nonzero top: the
                               // 132-bit radicand's low 66 bits are zero)
 reg   [6:0] loop_n;
-reg [127:0] mul_pd;           // registered DSP full product (F_MULT)
+reg [127:60] mul_pd;          // registered 64x64 DSP product bits [127:60] (mantissa + G/R)
+reg          mul_pd_sticky;   // registered OR-reduction of product bits [59:0] (sticky S)
 reg   [3:0] op_kind;          // 0 none, 1 add, 2 mul, 3 div, 4 sqrt
 reg   [4:0] sh_ret;           // staged shifter return state
 reg   [1:0] r_pr;             // rounding precision latched for F_UNFL
@@ -810,7 +813,7 @@ reg   [2:0] rn_g;
 always @* begin
 	case (fst)
 		F_ADDX:  begin rn_r = add_sum;            rn_s = 1'b0; end
-		F_MULT:  begin rn_r = mul_pd[127:60];     rn_s = (mul_pd[59:0] != 60'd0); end
+		F_MULT:  begin rn_r = mul_pd[127:60];     rn_s = mul_pd_sticky; end
 		F_SQRTL: begin rn_r = {qv, 1'b0};         rn_s = (srem != 69'd0); end
 		default: begin rn_r = {qv, 1'b0};         rn_s = (acc_hi != 65'd0); end
 	endcase
@@ -999,6 +1002,15 @@ always @(posedge clk)
 		         din_nice, q_n, src_fmt, din);
 		$finish;
 	end
+reg [95:0] sim_rdin;
+always @(posedge clk) begin
+	if (ce && fst == F_IDLE && !(frestore_unimp && frestore_resume) && !pipe_issue && rq && !pbusy)
+		sim_rdin <= din;
+	if (nreset && ce && fst == F_SRC && r_op != 7'h7F && din !== sim_rdin) begin
+		$display("FAIL: FPU din %h changed before F_SRC finished (was %h)", din, sim_rdin);
+		$finish;
+	end
+end
 // synthesis translate_on
 
 // P1: the operands (forwarded), the zero cases, order and exponents
@@ -1549,7 +1561,7 @@ always @(posedge clk) begin
 		sh_dst <= 0; sh_dtag <= 0;
 		wb_s <= 0; wb_e <= 0; wb_m <= 0; wb_grs <= 0;
 		dout <= 0;
-		r_fmt <= 0; r_dst <= 0; r_op <= 0; r_din <= 0;
+		r_fmt <= 0; r_dst <= 0; r_op <= 0;
 		r_ae7 <= 0;
 		r_unimp <= 0; r_stag <= 0; r_resume <= 0;
 		a_s <= 0; a_e <= 0; a_m <= 0; a_t <= 0;
@@ -1835,7 +1847,6 @@ always @(posedge clk) begin
 				r_op <= opmode;
 				// Preserve opclass and source register/format before execution.
 				sh_cmd <= {op_class, src_fmt, dst_r, opmode};
-				r_din <= din;
 				r_unimp <= 0;
 				r_resume <= 0;
 				// Retain the destination operand once at dispatch.  Later FPU
@@ -2084,37 +2095,37 @@ always @(posedge clk) begin
 					// memory operand to working format
 					case (r_fmt)
 						3'd0: begin : cv_l
-							a_s <= r_din[95];
-							a_t <= (r_din[95:64] == 32'd0) ? T_ZERO : T_NUM;
+							a_s <= din[95];
+							a_t <= (din[95:64] == 32'd0) ? T_ZERO : T_NUM;
 							a_m <= unp_m;
-							a_e <= (r_din[95:64] == 0) ? 17'd0 : 17'd16383 + 17'd31;
+							a_e <= (din[95:64] == 0) ? 17'd0 : 17'd16383 + 17'd31;
 							// integer bit at 63; a zero gets exponent 0 too, as
 							// F_NORM passes it by and an unimplemented-instruction
 							// frame (FSCALE.L #0) would carry an unnormal ETEMP
-							r_stag <= (r_din[95:64] == 32'd0) ? 3'd1 : 3'd0;
+							r_stag <= (din[95:64] == 32'd0) ? 3'd1 : 3'd0;
 							begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 						end
 						3'd4: begin : cv_w
-							a_s <= r_din[95];
-							a_t <= (r_din[95:80] == 16'd0) ? T_ZERO : T_NUM;
+							a_s <= din[95];
+							a_t <= (din[95:80] == 16'd0) ? T_ZERO : T_NUM;
 							a_m <= unp_m;
-							a_e <= (r_din[95:80] == 0) ? 17'd0 : 17'd16383 + 17'd15;
-							r_stag <= (r_din[95:80] == 16'd0) ? 3'd1 : 3'd0;
+							a_e <= (din[95:80] == 0) ? 17'd0 : 17'd16383 + 17'd15;
+							r_stag <= (din[95:80] == 16'd0) ? 3'd1 : 3'd0;
 							begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 						end
 						3'd6: begin : cv_b
-							a_s <= r_din[95];
-							a_t <= (r_din[95:88] == 8'd0) ? T_ZERO : T_NUM;
+							a_s <= din[95];
+							a_t <= (din[95:88] == 8'd0) ? T_ZERO : T_NUM;
 							a_m <= unp_m;
-							a_e <= (r_din[95:88] == 0) ? 17'd0 : 17'd16383 + 17'd7;
-							r_stag <= (r_din[95:88] == 8'd0) ? 3'd1 : 3'd0;
+							a_e <= (din[95:88] == 0) ? 17'd0 : 17'd16383 + 17'd7;
+							r_stag <= (din[95:88] == 8'd0) ? 3'd1 : 3'd0;
 							begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 						end
 						3'd1: begin : cv_s
-							a_s <= r_din[95];
-							if (r_din[94:87] == 8'hFF) begin
-								r_stag <= (r_din[86:64] != 0) ? 3'd3 : 3'd2;
-								a_t <= (r_din[86:64] != 0) ? T_NAN : T_INF;
+							a_s <= din[95];
+							if (din[94:87] == 8'hFF) begin
+								r_stag <= (din[86:64] != 0) ? 3'd3 : 3'd2;
+								a_t <= (din[86:64] != 0) ? T_NAN : T_INF;
 								a_e <= 17'h07FFF;
 								// 68040 extended NaNs are unnormal: preserve the
 								// source payload and leave the explicit integer bit clear.
@@ -2123,8 +2134,8 @@ always @(posedge clk) begin
 								a_m <= unp_m;
 								begin fst <= F_EXEC; wb_r <= (F_EXEC == F_WB); acc_r <= 1'b0; end
 							end
-							else if (r_din[94:87] == 8'd0) begin
-								if (r_din[86:64] != 0) begin
+							else if (din[94:87] == 8'd0) begin
+								if (din[86:64] != 0) begin
 									// denormalized single: an unsupported
 									// data type (vector 55), not an
 									// unimplemented instruction
@@ -2151,14 +2162,14 @@ always @(posedge clk) begin
 							else begin
 								r_stag <= 3'd0;
 								a_t <= T_NUM;
-								a_e <= {9'd0, r_din[94:87]} + 17'd16256; // -127+16383
+								a_e <= {9'd0, din[94:87]} + 17'd16256; // -127+16383
 								a_m <= unp_m;
 								// a binary operation: straight to F_BIN (as
 								// for a register source)
 								if (bin_op(r_op) && !r_unimp) begin
 									op_kind <= bin_kind(r_op);
 									grs <= 3'd0;
-									e_w <= $signed({9'd0, r_din[94:87]}) + 18'sd16256;
+									e_w <= $signed({9'd0, din[94:87]}) + 18'sd16256;
 									begin fst <= F_BIN; wb_r <= (F_BIN == F_WB); acc_r <= 1'b0; end
 								end
 								else if ((r_op == 7'h00 || r_op == 7'h40 || r_op == 7'h44) && !r_unimp) begin
@@ -2167,17 +2178,17 @@ always @(posedge clk) begin
 									// as F_ROUND starts)
 									mv_st <= !r_resume;
 									grs <= 3'd0;
-									e_w <= $signed({9'd0, r_din[94:87]}) + 18'sd16256;
+									e_w <= $signed({9'd0, din[94:87]}) + 18'sd16256;
 									begin fst <= F_ROUND; wb_r <= (F_ROUND == F_WB); acc_r <= 1'b1; end
 								end
 								else begin fst <= F_EXEC; wb_r <= (F_EXEC == F_WB); acc_r <= 1'b0; end
 							end
 						end
 						3'd5: begin : cv_d
-							a_s <= r_din[95];
-							if (r_din[94:84] == 11'h7FF) begin
-								r_stag <= (r_din[83:32] != 0) ? 3'd3 : 3'd2;
-								a_t <= (r_din[83:32] != 0) ? T_NAN : T_INF;
+							a_s <= din[95];
+							if (din[94:84] == 11'h7FF) begin
+								r_stag <= (din[83:32] != 0) ? 3'd3 : 3'd2;
+								a_t <= (din[83:32] != 0) ? T_NAN : T_INF;
 								a_e <= 17'h07FFF;
 								// Match the 68040 NaN encoding: bit 63 remains clear;
 								// only the payload (and, when needed, quiet bit 62) is
@@ -2185,8 +2196,8 @@ always @(posedge clk) begin
 								a_m <= unp_m;
 								begin fst <= F_EXEC; wb_r <= (F_EXEC == F_WB); acc_r <= 1'b0; end
 							end
-							else if (r_din[94:84] == 11'd0) begin
-								if (r_din[83:32] != 0) begin
+							else if (din[94:84] == 11'd0) begin
+								if (din[83:32] != 0) begin
 									// denormalized double: likewise the
 									// data type trap, vector 55
 									if (r_unimp) begin
@@ -2212,29 +2223,29 @@ always @(posedge clk) begin
 							else begin
 								r_stag <= 3'd0;
 								a_t <= T_NUM;
-								a_e <= {6'd0, r_din[94:84]} + 17'd15360; // -1023+16383
+								a_e <= {6'd0, din[94:84]} + 17'd15360; // -1023+16383
 								a_m <= unp_m;
 								if (bin_op(r_op) && !r_unimp) begin
 									op_kind <= bin_kind(r_op);
 									grs <= 3'd0;
-									e_w <= $signed({7'd0, r_din[94:84]}) + 18'sd15360;
+									e_w <= $signed({7'd0, din[94:84]}) + 18'sd15360;
 									begin fst <= F_BIN; wb_r <= (F_BIN == F_WB); acc_r <= 1'b0; end
 								end
 								else if ((r_op == 7'h00 || r_op == 7'h40 || r_op == 7'h44) && !r_unimp) begin
 									// a move: F_EXEC's work for it, here
 									mv_st <= !r_resume;
 									grs <= 3'd0;
-									e_w <= $signed({7'd0, r_din[94:84]}) + 18'sd15360;
+									e_w <= $signed({7'd0, din[94:84]}) + 18'sd15360;
 									begin fst <= F_ROUND; wb_r <= (F_ROUND == F_WB); acc_r <= 1'b1; end
 								end
 								else begin fst <= F_EXEC; wb_r <= (F_EXEC == F_WB); acc_r <= 1'b0; end
 							end
 						end
 						default: begin : cv_x
-							if (unsupported_x(r_din[94:80], r_din[63:0])) begin
+							if (unsupported_x(din[94:80], din[63:0])) begin
 								if (r_unimp) begin
 									{a_s, a_e, a_m, a_t} <=
-										unpack_x(r_din[95], r_din[94:80], r_din[63:0]);
+										unpack_x(din[95], din[94:80], din[63:0]);
 									r_stag <= 3'd4; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 								end
 								else begin
@@ -2244,9 +2255,9 @@ always @(posedge clk) begin
 								end
 							end
 							else if (r_unimp) begin
-								r_stag <= frame_tag_x(r_din[94:80], r_din[63:0]);
+								r_stag <= frame_tag_x(din[94:80], din[63:0]);
 								{a_s, a_e, a_m, a_t} <=
-									unpack_x(r_din[95], r_din[94:80], r_din[63:0]);
+									unpack_x(din[95], din[94:80], din[63:0]);
 								begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 							end
 							else begin : cv_xs
@@ -2256,8 +2267,8 @@ always @(posedge clk) begin
 								// operation starts as for a register source
 								reg [83:0] ua;
 								reg  [2:0] tg;
-								ua = unpack_x(r_din[95], r_din[94:80], r_din[63:0]);
-								tg = frame_tag_x(r_din[94:80], r_din[63:0]);
+								ua = unpack_x(din[95], din[94:80], din[63:0]);
+								tg = frame_tag_x(din[94:80], din[63:0]);
 								r_stag <= tg;
 								{a_s, a_e, a_m, a_t} <= ua;
 								if (bin_op(r_op) && ua[1:0] != T_NAN) begin
@@ -2745,8 +2756,9 @@ always @(posedge clk) begin
 
 			F_MULT: begin : f_mult
 				if (loop_n == 7'd2) begin : mul_fin
-					// mul_pd is the registered full 128-bit product, exactly
-					// the value the former 32-cycle radix-4 loop accumulated.
+					// mul_pd[127:60] and mul_pd_sticky hold the upper mantissa/G/R
+					// bits and pre-reduced low-60-bit sticky flag of the 128-bit
+					// product (saving 59 FFs vs registering mul_out[59:0] raw).
 					a_m <= rn_m;
 					grs <= rn_g;
 					if (rn_hi) e_w <= e_w + 18'sd1;
@@ -2757,7 +2769,10 @@ always @(posedge clk) begin
 					// the 64x64 DSP product (it replaced a 32-cycle radix-4
 					// loop): the partial products are registered in the
 					// first cycle (loop_n 0), summed into mul_pd in the second
-					if (loop_n == 7'd1) mul_pd <= mul_out;
+					if (loop_n == 7'd1) begin
+						mul_pd        <= mul_out[127:60];
+						mul_pd_sticky <= (mul_out[59:0] != 60'd0);
+					end
 					loop_n <= loop_n + 7'd1;
 				end
 			end
