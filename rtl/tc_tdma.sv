@@ -156,7 +156,7 @@ module tc_tdma
 	input      [31:0] sc_wdata,
 	input             sc_eval,       // pulse: dma_interrupt()
 	output reg        sc_ack,        // pulse: word done, Next already advanced
-	output reg [31:0] sc_rdata,      // with sc_ack (memory to device)
+	output     [31:0] sc_rdata,      // with sc_ack (memory to device)
 	output reg        sc_err,        // pulse: bus error, channel stopped
 	output            sc_enable,     // CSR ENABLE
 	output            sc_dev2m,      // direction of the last CSR write
@@ -168,7 +168,7 @@ module tc_tdma
 	// Ethernet transmit channel client port (tc_enet et_*): memory -> chip
 	input             et_req,        // level: read the longword at Next
 	output reg        et_ack,        // pulse: et_rdata valid, Next already advanced
-	output reg [31:0] et_rdata,
+	output     [31:0] et_rdata,
 	output reg  [2:0] et_n,          // with et_ack: valid bytes from et_rdata[31:24] (1..4)
 	output reg        et_err,        // pulse: bus error, channel stopped
 	output            et_enable,     // CSR ENABLE
@@ -190,7 +190,7 @@ module tc_tdma
 	// sound out channel client port (tc_kms so_*): memory -> sound box
 	input             so_req,        // level: read the longword at Next
 	output reg        so_ack,        // pulse: so_rdata valid, Next already advanced
-	output reg [31:0] so_rdata,      // one frame {L[15:0], R[15:0]}
+	output     [31:0] so_rdata,      // one frame {L[15:0], R[15:0]}
 	output            so_avail,      // ENABLE and Next < Limit
 
 	// sound in channel client port (tc_kms si_*): sound box -> memory
@@ -338,10 +338,9 @@ assign int_en_rx_dma   = c_cmp[C_ENRX];
 // BUFRESET on the SCSI CSR, or a write to the SCSI init register
 // (dma_initialize_buffer, dma.c:152-161).  Combinational so that tc_scsi
 // empties its buffer on the same clock as the register write.
-wire [31:0] init_val = merge(s_next, wdata, be);
 assign sc_bufreset = stb && we && ch == C_SCSI &&
                      ((is_csr && wcmd[7]) || is_init);
-assign sc_bufofs   = is_init ? init_val[3:0] : 4'd0;
+assign sc_bufofs   = is_init ? (be[0] ? wdata[3:0] : s_next[3:0]) : 4'd0;
 
 //----------------------------------------------------------------------------
 // register RAM for the channels without an engine (byte lanes, no reset)
@@ -464,10 +463,10 @@ wire [31:0] p_ptr_q = rsel[0] ? p_limit : p_next;
 wire [31:0] ff_ptr_q = (ch == C_ENTX) ? t_ptr_q : (ch == C_ENRX) ? r_ptr_q :
                        (ch == C_SNDOUT) ? o_ptr_q : (ch == C_SNDIN) ? i_ptr_q :
                        (ch == C_DSP) ? p_ptr_q : s_ptr_q;
-wire [31:0] ff_next  = (ch == C_ENTX) ? t_next  : (ch == C_ENRX) ? r_next  :
-                       (ch == C_SNDOUT) ? o_next : (ch == C_SNDIN) ? i_next :
-                       (ch == C_DSP) ? p_next : s_next;
-(* keep = 1 *) wire [31:0] w_merged = merge(is_init ? ff_next : ff_ptr_q, wdata, be);
+// Every channel's init register ($020042x0) has addr[3:2] == 2'b00 (rsel == 0),
+// where ff_ptr_q already selects *_next, so one byte-lane merger serves both
+// pointer writes (Next/Limit) and init-register writes.
+wire [31:0] w_merged = merge(ff_ptr_q, wdata, be);
 
 always @(posedge clk) begin
 	if (reset) begin
@@ -485,8 +484,7 @@ always @(posedge clk) begin
 		p_ss_valid <= rsel[0] ? ss_v_stop[ch] : ss_v_start[ch];
 		p_ff       <= is_csr  ? {3'b000, c_bex[ch], c_cmp[ch], 1'b0, c_sup[ch], c_en[ch], 24'd0} :
 		              is_slim ? en_rx_saved_limit :
-		              (is_ptr  && ch_ff && !ss_hit) ? ff_ptr_q :
-		              (is_init && ch_ff) ? ff_next : 32'd0;
+		              (((is_ptr && !ss_hit) || is_init) && ch_ff) ? ff_ptr_q : 32'd0;
 	end
 	if (p_stb) rdata <= p_ss  ? (p_ss_valid ? (p_ss_stop ? ss_cpu_q[31:0] : ss_cpu_q[63:32]) : 32'd0) :
 	                    p_ram ? ram_q : p_ff;
@@ -496,8 +494,16 @@ end
 // channel engines and register writes
 //----------------------------------------------------------------------------
 localparam [2:0] O_SCSI = 3'd0, O_ENRX = 3'd1, O_ENTX = 3'd2, O_SNDO = 3'd3, O_DSP = 3'd4, O_SNDI = 3'd5;
+// Shared memory-to-device data latch: sc_ack, et_ack, and so_ack are strictly
+// one-hot (m_owner selects at most one client per memory read beat), and each
+// client captures its word on its own *_ack strobe (saving 64 FFs).
+reg [31:0] client_rdata;
 reg  [2:0] m_owner;     // whose longword is on the memory master
 reg  [2:0] m_n;         // its byte count (Ethernet)
+
+assign sc_rdata = client_rdata;
+assign et_rdata = client_rdata;
+assign so_rdata = client_rdata;
 reg eval_pend;          // a SCSI eval waiting for in-flight word or Start/Stop pre-read
 reg si_eval_pend;       // a Sound-In eval waiting for Start/Stop pre-read
 reg orphan;             // the SCSI / sound client dropped its request before the word finished
@@ -551,9 +557,8 @@ always @(posedge clk) begin : engine
 		er_nibble <= 4'd0;
 		m_req <= 1'b0; m_we <= 1'b0; m_addr <= 30'd0; m_be <= 4'h0; m_wdata <= 32'd0;
 		m_owner <= O_SCSI; m_n <= 3'd0;
-		sc_rdata <= 32'd0;
-		et_rdata <= 32'd0; et_n <= 3'd0;
-		so_rdata <= 32'd0;
+		client_rdata <= 32'd0;
+		et_n <= 3'd0;
 		dd_rdata <= 8'd0;
 		eval_pend <= 1'b0;
 		si_eval_pend <= 1'b0;
@@ -617,10 +622,10 @@ always @(posedge clk) begin : engine
 				endcase
 			end
 			else if (m_ack) begin
+				client_rdata <= m_rdata;
 				case (m_owner)
 				O_SCSI: begin
 					sc_ack <= sc_req && !orphan;
-					sc_rdata <= m_rdata;
 					// a malformed limit must not carry Next past it (next_scsi)
 					s_next <= s_clamp ? s_limit : s_next + 32'd4;
 				end
@@ -630,7 +635,6 @@ always @(posedge clk) begin : engine
 				end
 				O_ENTX: begin
 					et_ack   <= 1'b1;
-					et_rdata <= m_rdata;
 					et_n     <= m_n;
 					t_next   <= t_next + {29'd0, m_n};
 				end
@@ -675,7 +679,6 @@ always @(posedge clk) begin : engine
 				default: if (so_req && !orphan && !o_cancel) begin
 					// sound out: one frame, then dma_interrupt() on the last
 					so_ack   <= 1'b1;
-					so_rdata <= m_rdata;
 					o_next   <= {o_next[31:2] + 30'd1, 2'b00};
 					if (o_last) begin
 						ev[C_SNDOUT] = 1'b1;
@@ -881,7 +884,7 @@ always @(posedge clk) begin : engine
 			end
 			if (is_init) begin
 				case (ch)
-				C_SCSI:   s_next <= init_val;
+				C_SCSI:   s_next <= w_merged;
 				C_ENTX:   t_next <= w_merged;
 				C_ENRX:   r_next <= w_merged;
 				C_SNDOUT: o_next <= w_merged;
