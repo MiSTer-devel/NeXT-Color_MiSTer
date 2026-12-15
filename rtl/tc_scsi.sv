@@ -682,10 +682,18 @@ task automatic esp_disconnect_reset;
 	end
 endtask
 
+// ESPCTRL_FLUSH (+$20 bit 2 = wdata[26]): tdma_esp_flush_buffer() acts on
+// an enabled device-to-memory channel (dma.c:1190-1197); like next_scsi,
+// only a window with room queues a pump.
+wire cpu_flush_write = stb && we && hit_dmactl && wdata[26] &&
+                       ch_enable && ch_dev2m && ch_room;
+// a pump is done after its fourth longword or when it reached Limit
+wire dma_flush_done = (xst == X_DI_WR) && ch_req && ch_ack &&
+                      dma_flush_active && (flush_left == 2'd0 || !ch_room);
+
 task automatic hard_reset;
 	begin
 		cmd_busy <= 0;
-		flp_active <= 0;
 		ti_aux_in <= 0; ti_aux_out <= 0;
 		ti_dma_started <= 0;
 		sel_stop <= 0; sel_dma <= 0; cdb_ti <= 0;
@@ -701,27 +709,38 @@ task automatic hard_reset;
 		status <= status & ~(STAT_INT|STAT_VGC|STAT_PE|STAT_GE|STAT_TC);
 		intstatus <= 8'h00;
 		mode_dma <= 0;
-		pad_mode <= 0; pad_single <= 0;
-		dma_flush_count <= 0;
-		dma_flush_return <= X_IDLE;
-		dma_flush_active <= 0;
-		flush_mid <= 0;
 		dma_irq_resume <= 0;
-		counter <= 0;
 		seqstep <= 8'h00;
 		command0 <= 8'h00;
 		command1 <= 8'h00;
 		cmd_inprogress <= 0;
 		cmd_waiting <= 0;
 		transfer_reported <= 0;
-		xst <= X_IDLE;
-		ch_req <= 0;
 		if (sd_ack_in) sd_abort_wait <= 1;
 		sd_rd <= 0;
 		sd_wr <= 0;
 		sd_read_owned <= 0;
 		win_act <= 0;
 		msel <= 0;
+		// ESPCTRL_RESET resets the NCR53C90 chip only, not the shared TDMA
+		// channel buffer, an active/queued ESPCTRL_FLUSH pump, or an in-flight
+		// 82077 floppy sector (exc_dispatch leaves bit 1 set across bfd RMWs).
+		if (cpu_flush_write || dma_flush_count != 0) begin
+			if (!flp_active) begin
+				pad_mode <= 0; pad_single <= 0;
+				counter <= 0;
+				dma_flush_return <= X_IDLE;
+			end
+		end
+		else if (!flp_active) begin
+			pad_mode <= 0; pad_single <= 0;
+			counter <= 0;
+			dma_flush_return <= X_IDLE;
+			dma_flush_active <= 0;
+			flush_mid <= 0;
+			xst <= X_IDLE;
+			ch_req <= 0;
+		end
 	end
 endtask
 
@@ -858,15 +877,6 @@ wire [2:0] cmd_lun = sel_atn ? t_lun : cdb1[7:5];
 // priority and leave the engine state in place so it retries on the next
 // clock, avoiding two helper calls updating the FIFO from one stale count.
 wire cpu_fifo_access = stb && hit_fifo;
-
-// ESPCTRL_FLUSH (+$20 bit 2 = wdata[26]): tdma_esp_flush_buffer() acts on
-// an enabled device-to-memory channel (dma.c:1190-1197); like next_scsi,
-// only a window with room queues a pump.
-wire cpu_flush_write = stb && we && hit_dmactl && wdata[26] &&
-                       ch_enable && ch_dev2m && ch_room;
-// a pump is done after its fourth longword or when it reached Limit
-wire dma_flush_done = (xst == X_DI_WR) && ch_req && ch_ack &&
-                      dma_flush_active && (flush_left == 2'd0 || !ch_room);
 
 // Execute the active (bottom) rank.  Writes to the command register are
 // queued separately below so a command cannot preempt an in-flight one.
@@ -1114,13 +1124,16 @@ task automatic reg_write;
 				if (v[1]) hard_reset;    // ESPCTRL_RESET
 				// tdma_esp_flush_buffer(): only an enabled device-to-memory
 				// channel with room in its window takes a pump (up to 16
-				// bytes, see X_DI_WR).
-				if (v[2] && ch_enable && ch_dev2m && ch_room) begin
-					if (dma_flush_count == 0)
-						// An IRQ expiring on this edge has already been
-						// raised by X_INT_WAIT; do not schedule it again.
-						dma_flush_return <= (xst == X_INT_WAIT && dly_us == 0) ? X_IDLE : xst;
-					xst <= X_DI_WR;
+				// bytes, see X_DI_WR); at Limit it still evaluates chaining.
+				if (v[2] && ch_enable && ch_dev2m) begin
+					if (ch_room) begin
+						if (dma_flush_count == 0)
+							// An IRQ expiring on this edge has already been
+							// raised by X_INT_WAIT; do not schedule it again.
+							dma_flush_return <= ((v[1] && !flp_active) || (xst == X_INT_WAIT && dly_us == 0)) ? X_IDLE : xst;
+						xst <= X_DI_WR;
+					end
+					else dma_hit_limit;
 				end
 			end
 			6'h21: dma_status <= v;
