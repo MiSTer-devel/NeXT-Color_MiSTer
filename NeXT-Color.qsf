@@ -51,9 +51,9 @@ set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
 set_global_assignment -name SEED 7
 
 # Fitter recipe and build switches from MacQuadra800_MiSTer (its release recipe,
-# minus MISTER_DISABLE_SHADOWMASK and the other switches that need its patched sys/,
-# and minus MISTER_DOWNSCALE_NN: 832 lines onto 720p is a downscale, and text
-# needs the filtered one).
+# with MISTER_DISABLE_VGA_OSD and MISTER_DISABLE_SHADOWMASK carried in
+# sys/sys_top.v, minus MISTER_DOWNSCALE_NN: 832 lines onto 720p is a downscale,
+# and text needs the filtered one).
 # Seed history (full compiles):
 #   seed 1  (1be854e, 2026-09-26): 34,974 ALMs (83%), 263 M10K; clk_sys -0.068 ns
 #           (TNS -0.106, all inside ap040_core epf_data), HDMI -0.069 ns (sys/),
@@ -121,6 +121,9 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_YC=1"
 # No OSD on the analog output (HDMI keeps it): sys/sys_top.v carries
 # MacQuadra800_MiSTer's MISTER_DISABLE_VGA_OSD switch; ~514 ALMs (2026-09-27).
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
+# No arcade CRT shadowmask overlay on HDMI: NeXTstation drives a flat 1120x832
+# workstation monitor, freeing HDMI_shadowmask's ALMs and M10Ks in sys/sys_top.v.
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_SHADOWMASK=1"
 # the DSP56001 runs in the FPGA (tc_dsp56k + rtl/dsp56k).  NEXT_DSP_ARM=1
 # selects the DSP on the ARM instead (tc_dsp + Main next_dsp), NEXT_NO_DSP=1
 # leaves it out (registers read 0)
@@ -144,6 +147,28 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
 # snoop on 6/6 (524-528 s); 20261010 4/4.
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
+# 26 MHz machine-bus peripherals (38.46 ns period, >1.0 ns setup slack): enable
+# AUTO_RESOURCE_SHARING ON (Quartus defaults it off, duplicating adders and
+# comparators across FSM branches) and disable physical-synthesis register
+# retiming so Quartus does not duplicate flip-flops where timing is already met.
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_dsp56k:dsp"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_dsp56k:dsp"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scsi:esp"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scsi:esp"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_floppy:floppy"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_floppy:floppy"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_enet_bridge:enet_bridge"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_enet_bridge:enet_bridge"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_tdma:dma"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_tdma:dma"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_kms:kms"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_kms:kms"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_enet:enet"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_enet:enet"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scc:scc"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scc:scc"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scr:scr"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scr:scr"
 
 #set_global_assignment -name VERILOG_MACRO "MISTER_FB=1"
 
