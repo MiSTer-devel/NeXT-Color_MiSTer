@@ -136,6 +136,18 @@ wire   [7:0] sd_buff_din;
 logic        sd_buff_wr = 0;
 wire         sd_busy, cd_fwd_stb;
 
+logic        flp_select = 0, flp_req = 0, flp_wr = 0;
+logic [10:0] flp_len = 0;
+wire   [9:0] flp_addr;
+wire         flp_bwe, flp_done;
+wire   [7:0] flp_bwdata;
+logic  [7:0] flp_bq = 0;
+logic  [7:0] flp_mem [0:511];
+always @(posedge clk) begin
+	flp_bq <= flp_mem[flp_addr[8:0]];
+	if (flp_bwe) flp_mem[flp_addr[8:0]] <= flp_bwdata;
+end
+
 tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.clk(clk), .reset(reset),
 	.stb(esp_stb), .we(esp_we), .addr(esp_addr), .be(esp_be), .wdata(esp_wdata),
@@ -148,7 +160,10 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.img_mounted(img_mounted), .img_readonly(1'b0), .img_size(img_size),
 	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(cd_fwd_stb)
+	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(cd_fwd_stb),
+	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
+	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
+	.flp_done(flp_done)
 );
 
 tc_tdma dma (
@@ -1598,6 +1613,129 @@ initial begin
 		check(dram[(DBUF + 32'h10 - 1 - DRAM_BASE) / 4] == 32'h5AA0A1A2,
 		      $sformatf("dsp: bytes written on their lanes: %08x", dram[(DBUF + 32'h10 - 1 - DRAM_BASE) / 4]));
 		tdma_w(P_CSR, 32'h0010_0000);
+	end
+
+	//------------------------------------------------------------
+	// floppy bfd path: exc_dispatch ($01001a06) leaves ESPCTRL_RESET ($02)
+	// latched in $02114020 across fc_send_cmd / fc_intr RMWs (ori.b / andi.b),
+	// so ESPCTRL_FLUSH arrives as $1E (MODE_DMA|DMA_READ|FLUSH|RESET) and
+	// must still pump 16 zero bytes into the 32-byte tail descriptor so
+	// dma_bytes_moved sees dh_start < Next < dh_stop.
+	//------------------------------------------------------------
+	$display("floppy bfd DMA + ESPCTRL_FLUSH with ESPCTRL_RESET latched");
+	begin : flpch
+		localparam logic [31:0] FBUF  = 32'h0432_0000;
+		localparam logic [31:0] FTAIL = 32'h0432_0400;
+		logic [7:0] b;
+		int k;
+		bit ok;
+
+		// exc_dispatch ($704): $02114020 = $02, $02114003 = $03
+		esp_w(6'h20, 8'h02);
+		esp_w(6'h03, 8'h03);
+		delay_us(600);
+
+		for (k = 0; k < 512; k++) flp_mem[k] = 8'((k * 7 + 8'h3D) & 8'hFF);
+		for (k = 0; k < 128; k++) dram[(FBUF - DRAM_BASE) / 4 + k] = 32'hDEAD_BEEF;
+		for (k = 0; k < 8;   k++) dram[(FTAIL - DRAM_BASE) / 4 + k] = 32'hCAFE_BABE;
+
+		// dma_start: main 512-byte buffer chained to 32-byte tailbuf
+		win_lo0 = FBUF;  win_hi0 = FBUF + 512;
+		win_lo1 = FTAIL; win_hi1 = FTAIL + 32;
+		win_any = 1'b1;
+		tdma_w(T_CSR,   32'h0094_0000);             // BUFRESET | RESET | DEV2M
+		tdma_w(T_NEXT,  FBUF);
+		tdma_w(T_LIMIT, FBUF + 512);
+		tdma_w(T_START, FTAIL);
+		tdma_w(T_STOP,  FTAIL + 32);
+		tdma_w(T_CSR,   32'h0007_0000);             // DEV2M | SETSUPDATE | SETENABLE
+
+		// 82077 requests sector DMA as soon as the 9th command byte lands,
+		// before fc_send_cmd finishes its ori.b #$08 / ori.b #$10 on $02114020.
+		flp_select = 1'b1;
+		flp_wr     = 1'b1;
+		flp_len    = 11'd512;
+		@(negedge clk); flp_req = 1'b1;
+		repeat (12) @(posedge clk);
+
+		esp_r(6'h20, b);
+		check(b == 8'h02, $sformatf("floppy: $02114020 kept $02 from $704, got %02x", b));
+		esp_w(6'h20, b | 8'h08);                    // $0A: DMA_READ | RESET mid-sector
+		esp_r(6'h20, b);
+		esp_w(6'h20, b | 8'h10);                    // $1A: MODE_DMA | DMA_READ | RESET mid-sector
+
+		fork
+			begin wait (flp_done); end
+			begin repeat (20000) @(posedge clk); end
+		join_any
+		disable fork;
+		check(flp_done, "floppy: read sector completed despite ESPCTRL_RESET RMW");
+		@(negedge clk); flp_req = 1'b0;
+		repeat (10) @(posedge clk);
+
+		tdma_r(T_CSR, v);
+		check((v & 32'h0F00_0000) == 32'h0900_0000, $sformatf("floppy: chained to tail descriptor: CSR %08x", v));
+		tdma_r(T_NEXT, v);
+		check(v == FTAIL, $sformatf("floppy: Next at tail dh_start %08x before flush, got %08x", FTAIL, v));
+
+		// fc_intr: 1x { ori.b #$04 ($1E); delay 5; andi.b #$FB ($1A); delay 5 }; andi.b #$EF ($0A)
+		esp_r(6'h20, b);
+		check(b == 8'h1A, $sformatf("floppy: pre-flush ctrl %02x", b));
+		esp_w(6'h20, b | 8'h04);                    // $1E: FLUSH | RESET!
+		delay_us(5);
+		esp_r(6'h20, b);
+		esp_w(6'h20, b & ~8'h04);                   // $1A
+		delay_us(5);
+		esp_r(6'h20, b);
+		esp_w(6'h20, b & ~8'h10);                   // $0A
+		repeat (40) @(posedge clk);
+
+		tdma_r(T_NEXT, v);
+		check(v == FTAIL + 16, $sformatf("floppy: FLUSH|$02 advanced Next to FTAIL+16 (%08x), got %08x", FTAIL + 16, v));
+
+		ok = 1'b1;
+		for (k = 0; k < 128 && ok; k++) begin
+			logic [31:0] exp_w;
+			exp_w = {flp_mem[4*k], flp_mem[4*k+1], flp_mem[4*k+2], flp_mem[4*k+3]};
+			ok = (dram[(FBUF - DRAM_BASE) / 4 + k] == exp_w);
+		end
+		check(ok, "floppy: 512 bytes in FBUF match 82077 sector data");
+		check(dram[(FTAIL - DRAM_BASE) / 4 + 0] == 32'd0 &&
+		      dram[(FTAIL - DRAM_BASE) / 4 + 3] == 32'd0 &&
+		      dram[(FTAIL - DRAM_BASE) / 4 + 4] == 32'hCAFE_BABE,
+		      "floppy: 16 zero-padded flush bytes written to FTAIL..FTAIL+15 only");
+
+		// memory -> floppy write sector with ESPCTRL_RESET latched in $02114020
+		for (k = 0; k < 512; k++) flp_mem[k] = 8'h00;
+		tdma_w(T_CSR,   32'h0090_0000);             // BUFRESET | RESET (M2DEV)
+		tdma_w(T_NEXT,  FBUF);
+		tdma_w(T_LIMIT, FBUF + 512);
+		tdma_w(T_CSR,   32'h0001_0000);             // SETENABLE (M2DEV)
+		flp_wr = 1'b0;
+		@(negedge clk); flp_req = 1'b1;
+		repeat (8) @(posedge clk);
+		esp_r(6'h20, b);
+		esp_w(6'h20, (b & ~8'h08) | 8'h10);         // $12: MODE_DMA | RESET mid-write
+		fork
+			begin wait (flp_done); end
+			begin repeat (20000) @(posedge clk); end
+		join_any
+		disable fork;
+		check(flp_done, "floppy: write sector completed despite ESPCTRL_RESET RMW");
+		@(negedge clk); flp_req = 1'b0;
+		repeat (10) @(posedge clk);
+		ok = 1'b1;
+		for (k = 0; k < 128 && ok; k++) begin
+			logic [31:0] got_w;
+			got_w = {flp_mem[4*k], flp_mem[4*k+1], flp_mem[4*k+2], flp_mem[4*k+3]};
+			ok = (got_w == dram[(FBUF - DRAM_BASE) / 4 + k]);
+		end
+		check(ok, "floppy: 512 bytes written from FBUF to 82077 sector buffer");
+
+		flp_select = 1'b0;
+		esp_w(6'h20, 8'h00);
+		tdma_w(T_CSR, 32'h0010_0000);
+		win_any = 1'b0;
 	end
 
 	//------------------------------------------------------------
