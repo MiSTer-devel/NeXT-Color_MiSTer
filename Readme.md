@@ -127,7 +127,7 @@ The menu follows the MiSTer OSD standard
 | Video > | P2: **Aspect ratio** and **Scale**, how the scaler fits the picture (see Display) |
 | Input > | P3: **Swap Alt/Win keys** (see Keyboard and mouse) and **Audio input** (Silence (default) or ADC via LTC2308) |
 | Serial & MIDI > | P4: **Serial port on UART** (A (default) or B: the SCC port wired to the MiSTer UART) and the MT32-pi settings (see Serial and MIDI) |
-| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), and **NVRAM** (mount a 64-byte `.nvr`/`.bin`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
+| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), and **NVRAM** (mount a 64- to 512-byte `.nvr`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
 | Changes pending | Shown while a changed setting is waiting for Apply and reset |
 | Apply and reset | Reset the machine with the current settings and close the OSD; the disk mounts stay |
 
@@ -135,12 +135,29 @@ The menu follows the MiSTer OSD standard
 else (Memory, Network interface, Video, Advanced) is taken at the next reset:
 Apply and reset, the MiSTer's reset button or the next core start. Until then
 "Changes pending" shows. The keyboard's reset (Win+Alt+keypad *) restarts
-the machine with the settings it is running. When a writable **NVRAM** image is
-mounted in **Advanced > NVRAM**, guest NVRAM changes (ROM monitor `p`, volume,
-brightness, boot command) auto-save ~1 second after each write and persist
-across resets and power cycles (blank files auto-initialize from the OSD
-defaults); without a mounted NVRAM file, power-on and OSD resets rebuild the
-default image from the OSD's boot device.
+the machine with the settings it is running. Without a mounted NVRAM file,
+power-on and OSD resets rebuild the default NVRAM image from the OSD's
+Memory, Self test and Boot device.
+
+**Persistent NVRAM.** Mount a file in **Advanced > NVRAM** to keep the NVRAM
+across power cycles. Guest changes (ROM monitor `p`, volume, brightness, boot
+command) are saved to it about 1 second after each write.
+
+- **Which files.** Only `.nvr` or `.ram` files of 64 to 512 bytes are used. To
+  start one, make an empty 512-byte file (all zeros): it is filled with the
+  default image from the OSD settings on the first mount. A larger file, such
+  as a ROM or a disk image picked by mistake, is ignored: nothing is read from
+  it or written to it.
+- **Auto-save only writes a file the core recognises:** one that loaded as a
+  valid NeXT NVRAM image, or a blank one. A file that is not blank but has no
+  valid NVRAM image is never overwritten by auto-save; use **Save NVRAM** to
+  write the current image to it on purpose. **Load NVRAM** reads the file
+  again and resets the machine.
+- **OSD settings with a file mounted.** The file's settings are kept over a
+  reset, except for the OSD options you changed: changing **Memory**, **Self
+  test** or **Boot device** and pressing **Apply and reset** writes just that
+  setting into the NVRAM, and the file is saved. Options you did not touch do
+  not override what the guest set, such as a boot command typed at `NeXT>`.
 
 All disk slots, the CD-ROM and the floppy included, are remembered and
 mounted again when the core starts.
