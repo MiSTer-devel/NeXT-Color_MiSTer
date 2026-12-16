@@ -41,6 +41,13 @@ reg  [95:0] boot_cmd = 96'd0;
 reg         power_key = 1'b0;
 
 wire        dout, drive, pint, dout2, drive2, pint2;
+reg         nv_present = 1'b0, nv_load_start = 1'b0, nv_load_done = 1'b0, nv_wr = 1'b0;
+reg   [5:0] nv_addr = 6'd0;
+reg   [7:0] nv_wdata = 8'd0;
+wire  [7:0] nv_rdata;
+wire        nv_dirty, nv_owned;
+integer     dirty_cnt = 0;
+always @(posedge clk) if (nv_dirty) dirty_cnt <= dirty_cnt + 1;
 wire  [7:0] dbg, dbg2;
 
 tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut (
@@ -48,8 +55,9 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut (
 	.rtc_ce(ce), .rtc_clk(sclk), .rtc_din(din), .rtc_dout(dout), .rtc_drive(drive),
 	.timestamp(ts), .ram_cfg(ram_cfg), .pot_on(pot_on), .boot_cmd(boot_cmd),
 	.power_key(power_key), .power_int(pint),
-	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
-	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
+	.nv_present(nv_present), .nv_load_start(nv_load_start), .nv_load_done(nv_load_done),
+	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty),
+	.nv_owned(nv_owned),
 	.dbg_last_reg(dbg)
 );
 
@@ -60,6 +68,7 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut2 (
 	.power_key(1'b0), .power_int(pint2),
 	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
 	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
+	.nv_owned(),
 	.dbg_last_reg(dbg2)
 );
 
@@ -313,6 +322,52 @@ task automatic check_image(input [1:0] cfg, input pot, input [95:0] bc, input st
 		         what, got[0], got[1], got[2], got[3], got[10], got[11], got[14], got[17],
 		         {got[18], got[19], got[20], got[21], got[22], got[23], got[24], got[25],
 		          got[26], got[27], got[28], got[29]}, got[30], got[31]);
+	end
+endtask
+
+// persisted image helpers: ld_img[0..63] is what the HPS loads from slot 6
+reg [7:0] ld_img [0:63];
+reg [7:0] keep   [0:31];
+
+task automatic ld_fix_sum;
+	integer i;
+	reg [31:0] s;
+	begin
+		s = 32'd0;
+		for (i = 0; i < 30; i = i + 2) begin
+			s = s + {16'd0, ld_img[i], ld_img[i+1]};
+			if (s >= 32'h10000) s = s - 32'h10000 + 32'd1;
+		end
+		ld_img[30] = ~s[15:8];
+		ld_img[31] = ~s[7:0];
+	end
+endtask
+
+// the top level's slot-6 load: start, 64 byte strobes (as sd_buff_wr), done
+task automatic nv_load;
+	integer i;
+	begin
+		@(posedge clk); nv_present <= 1'b1; nv_load_start <= 1'b1;
+		@(posedge clk); nv_load_start <= 1'b0;
+		for (i = 0; i < 64; i = i + 1) begin
+			@(posedge clk); nv_wr <= 1'b1; nv_addr <= i[5:0]; nv_wdata <= ld_img[i];
+			@(posedge clk); nv_wr <= 1'b0;
+		end
+		@(posedge clk); nv_load_done <= 1'b1;
+		@(posedge clk); nv_load_done <= 1'b0;
+		wait_clks(80);                 // a rebuild of a blank / corrupt file
+	end
+endtask
+
+// read the image back like the ROM and compare with keep[]: ok checksum
+task automatic check_keep(input string what);
+	integer i;
+	begin
+		nvram_read(ok);
+		checks = checks + 1;
+		if (!ok) fail($sformatf("%s: ROM rejects the checksum %h%h", what, got[30], got[31]));
+		for (i = 0; i < 30; i = i + 1)
+			expect8(got[i], keep[i], $sformatf("%s byte %0d", what, i));
 	end
 endtask
 
@@ -636,6 +691,88 @@ initial begin
 	end
 	scr2(1'b0, 1'b0, 1'b0);
 	in_rd_data = 1'b0;
+
+	//------------------------------------------------------------
+	$display("(9) persisted NVRAM (slot 6): ownership and OSD patches");
+	ram_cfg = 2'd0; pot_on = 1'b0; boot_cmd = 96'd0;
+	do_config_reset;
+	// (a) blank file: owned, initialized from the OSD
+	for (i = 0; i < 64; i = i + 1) ld_img[i] = 8'h00;
+	nv_load;
+	expect1(nv_owned, 1'b1, "blank $00 file owned");
+	check_image(2'd0, 1'b0, 96'd0, "blank file initialized");
+	for (i = 0; i < 64; i = i + 1) ld_img[i] = 8'hFF;
+	nv_load;
+	expect1(nv_owned, 1'b1, "blank $FF file owned");
+	// (b) not an NVRAM image (a ROM, say): rebuilt in the FPGA, not owned
+	for (i = 0; i < 64; i = i + 1) ld_img[i] = 8'(i * 37 + 5);
+	nv_load;
+	expect1(nv_owned, 1'b0, "corrupt file not owned");
+	check_image(2'd0, 1'b0, 96'd0, "corrupt file rebuilt");
+	ld_img[0] = 8'h94; ld_fix_sum; ld_img[0] = 8'h44;   // checksum right, magic wrong
+	nv_load;
+	expect1(nv_owned, 1'b0, "bad magic not owned");
+	ld_img[0] = 8'h94; ld_img[30] = ~ld_img[30];         // magic right, checksum wrong
+	nv_load;
+	expect1(nv_owned, 1'b0, "bad checksum not owned");
+	// (c) a valid image that differs from the OSD (cfg1, POT on, "sd", byte 5 $5A)
+	pot_on = 1'b1;                     // OSD: Self test On (the image agrees)
+	build_expected(2'd1, 1'b1, {"sd", 80'd0});
+	for (i = 0; i < 32; i = i + 1) ld_img[i] = exp_img[i];
+	for (i = 32; i < 64; i = i + 1) ld_img[i] = 8'h00;
+	ld_img[5] = 8'h5A;
+	ld_fix_sum;
+	nv_load;
+	expect1(nv_owned, 1'b1, "valid file owned");
+	for (i = 0; i < 32; i = i + 1) keep[i] = ld_img[i];
+	check_keep("valid file loaded as is");
+	// reset with no OSD change: the image is kept, nothing to save
+	k = dirty_cnt;
+	do_config_reset;
+	check_keep("valid file, reset, no OSD change");
+	expect32(dirty_cnt - k, 0, "no save after an unchanged reset");
+	// the guest changes the boot command (ROM monitor): kept over a reset
+	rtc_write(8'd18, "b"); rtc_write(8'd19, "d");
+	keep[18] = "b"; keep[19] = "d";
+	k = dirty_cnt;
+	do_config_reset;
+	nvram_read(ok);
+	expect8(got[18], "b", "guest boot command kept (0)");
+	expect8(got[19], "d", "guest boot command kept (1)");
+	expect32(dirty_cnt - k, 0, "no patch save after an unchanged reset");
+	// OSD Boot device -> Network: only bytes 18-29 change, checksum valid, saved
+	boot_cmd = {"en", 80'd0};
+	k = dirty_cnt;
+	do_config_reset;
+	for (i = 0; i < 12; i = i + 1) keep[18 + i] = boot_cmd[95 - 8 * i -: 8];
+	check_keep("OSD boot -> en patched");
+	expect8(got[5], 8'h5A, "guest byte 5 kept by the boot patch");
+	expect8(got[14], 8'h11, "POT kept by the boot patch");
+	expect32(dirty_cnt - k, 1, "one save after the boot patch");
+	// OSD Memory -> 16 MB and Self test -> Off: SIMM word and POT patched
+	ram_cfg = 2'd2; pot_on = 1'b0;
+	k = dirty_cnt;
+	do_config_reset;
+	build_expected(2'd2, 1'b0, 96'd0);
+	keep[10] = exp_img[10]; keep[11] = exp_img[11]; keep[14] = 8'h00;
+	check_keep("OSD memory + self test patched");
+	expect8(got[18], "e", "boot command kept by the memory patch");
+	expect32(dirty_cnt - k, 1, "one save after the memory patch");
+	// a long config_reset with a change: patched once, after release
+	boot_cmd = 96'd0;
+	k = dirty_cnt;
+	@(posedge clk); config_reset <= 1'b1;
+	wait_clks(500);
+	@(posedge clk); config_reset <= 1'b0;
+	wait_clks(80);
+	for (i = 18; i < 30; i = i + 1) keep[i] = 8'h00;
+	check_keep("long reset, boot -> empty");
+	expect32(dirty_cnt - k, 1, "one save after the long reset");
+	// file removed: config_reset rebuilds from the OSD again
+	@(posedge clk); nv_present <= 1'b0;
+	do_config_reset;
+	expect1(nv_owned, 1'b0, "no file, not owned");
+	check_image(2'd2, 1'b0, 96'd0, "file removed, rebuilt");
 
 	//------------------------------------------------------------
 	if (errors == 0) begin

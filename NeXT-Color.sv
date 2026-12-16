@@ -147,7 +147,7 @@ localparam CONF_STR = {
 	"P5O[5],Self test,On,Off;",
 	"P5O[15],DSP memory,24KB,96KB;",
 	"P5-;",
-	"P5SC6,NVRBINRAM,NVRAM;",
+	"P5SC6,NVRRAM,NVRAM;",
 	"P5R[13],Save NVRAM;",
 	"P5R[14],Load NVRAM;",
 
@@ -303,7 +303,8 @@ end
 
 // The KMS magic reset ($C6 $1000A825, hardware-summary 6.2) resets the
 // machine but not the NVRAM image; the OSD/power-up reset rebuilds it
-// (unless a valid persisted NVRAM image is mounted on slot 6).
+// (with a valid persisted NVRAM image mounted on slot 6 it keeps the image
+// and patches in only the OSD options that changed: tc_mccs1850).
 wire        reset_req;
 reg         nv_rst_req = 0;
 reg   [7:0] kms_reset_cnt = 0;
@@ -431,7 +432,13 @@ wire        led;
 // Persistent NVRAM controller (SD slot 6): auto-loads block 0 on mount,
 // auto-saves ~1 second after the guest writes NVRAM (when writable), and
 // supports manual OSD Save/Load NVRAM buttons (status[13]/status[14]).
-wire       nv_dirty;
+// Only a 64..512-byte file is taken as NVRAM (a ROM or a disk image picked
+// by mistake is ignored: nothing is read from or written to it), and auto-
+// save only writes a file that loaded as a valid NVRAM image or was blank
+// (nv_owned), or that the user saved to with Save NVRAM.
+wire       nv_dirty, nv_owned;
+wire       nv_size_ok = (img_size >= 64'd64) && (img_size <= 64'd512);
+reg        nv_saved = 0;
 reg        nv_mounted = 0, nv_ro = 0;
 reg        nv_busy = 0, nv_loading = 0;
 reg        nv_load_start = 0, nv_load_done = 0;
@@ -450,14 +457,15 @@ always @(posedge clk_sys) begin
 	nv_old_mnt    <= img_mounted_v[6];
 
 	if (img_mounted_v[6] && !nv_old_mnt) begin
-		nv_mounted   <= (img_size >= 64'd64);
+		nv_mounted   <= nv_size_ok;
 		nv_ro        <= img_readonly;
+		nv_saved     <= 1'b0;
 		nv_save_pend <= 1'b0;
 		nv_save_tmr  <= 25'd0;
 	end
 
-	// Auto-save ~1 s after last guest NVRAM write when a writable image is mounted
-	if (nv_dirty && nv_mounted && !nv_ro) begin
+	// Auto-save ~1 s after last guest NVRAM write when a writable NVRAM image is mounted
+	if (nv_dirty && nv_mounted && !nv_ro && (nv_owned || nv_saved)) begin
 		nv_save_pend <= 1'b1;
 		nv_save_tmr  <= CLK_SYS_HZ[24:0];
 	end else if (nv_save_pend && nv_save_tmr != 25'd0) begin
@@ -470,7 +478,7 @@ always @(posedge clk_sys) begin
 	end
 
 	if (!nv_busy) begin
-		if ((img_mounted_v[6] && !nv_old_mnt && img_size >= 64'd64) ||
+		if ((img_mounted_v[6] && !nv_old_mnt && nv_size_ok) ||
 		    (status[14] && !nv_old_load && nv_mounted)) begin
 			nv_busy       <= 1'b1;
 			nv_loading    <= 1'b1;
@@ -482,6 +490,7 @@ always @(posedge clk_sys) begin
 			nv_loading   <= 1'b0;
 			nv_sd_wr     <= 1'b1;
 			nv_save_pend <= 1'b0;
+			if (status[13] && !nv_old_save) nv_saved <= 1'b1;
 		end
 	end else if (nv_old_ack && !sd_ack_v[6]) begin
 		nv_busy <= 1'b0;
@@ -559,6 +568,7 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.nv_wdata(sd_buff_dout),
 	.nv_rdata(nv_rdata),
 	.nv_dirty(nv_dirty),
+	.nv_owned(nv_owned),
 
 	.img_mounted({2'b00, img_mounted_v[3:0]}),
 	.img_readonly(img_readonly),

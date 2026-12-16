@@ -211,6 +211,7 @@ tc_machine machine
 	.nv_wdata(8'd0),
 	.nv_rdata(),
 	.nv_dirty(),
+	.nv_owned(),
 
 	.img_mounted({2'b00, img_mounted[3:0]}),
 	.img_readonly(img_readonly),
