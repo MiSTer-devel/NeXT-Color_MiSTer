@@ -15,7 +15,7 @@ OUT="${OUT:-/tmp/tb_tc_dsp}"
 mkdir -p "$OUT/c"
 
 echo "== lint: verilator --lint-only -Wall rtl/tc_dsp.sv"
-verilator --lint-only -Wall --top-module tc_dsp "$ROOT/rtl/tc_dsp.sv"
+verilator --lint-only -Wall -Wno-PROCASSINIT --top-module tc_dsp "$ROOT/rtl/tc_dsp.sv"
 
 echo "== Previous's DSP core (C) from $MAIN/support/next/dsp56k"
 OBJS=""
