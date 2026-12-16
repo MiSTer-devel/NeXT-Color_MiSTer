@@ -64,6 +64,7 @@ module tc_scr
 	input       [7:0] nv_wdata,
 	output      [7:0] nv_rdata,
 	output            nv_dirty,
+	output            nv_owned,
 
 	output            led,
 	output            timer_ipl7,
@@ -128,6 +129,7 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) rtc
 	.nv_wdata(nv_wdata),
 	.nv_rdata(nv_rdata),
 	.nv_dirty(nv_dirty),
+	.nv_owned(nv_owned),
 	.dbg_last_reg()
 );
 

@@ -112,6 +112,12 @@
 //                  ($40-$5F) is kept.  The image is written one byte per
 //                  clock during the 32 clocks after config_reset falls, from
 //                  the live ram_cfg / pot_on / boot_cmd.
+//                  With a valid persisted image mounted (nv_valid) the image
+//                  is kept instead, and only the fields whose OSD option
+//                  changed since the last config_reset are patched in when
+//                  it falls: SIMM word (10-11, Memory), POT (14, Self test),
+//                  boot command (18-29, Boot device).  The checksum is
+//                  recomputed and nv_dirty pulses so the file is saved.
 //    FPGA configuration: the same build, plus $40-$5F cleared; the clock
 //                  starts at NEXT_START_SEC and is seeded from TIMESTAMP on
 //                  its first toggle, clamped to [0, NEXT_LIMIT_SEC) like
@@ -208,7 +214,8 @@ module tc_mccs1850 #(
 	input       [5:0] nv_addr,            // byte address 0..63 (load write / save read)
 	input       [7:0] nv_wdata,           // byte written during load
 	output reg  [7:0] nv_rdata,           // registered byte read for save
-	output            nv_dirty,           // 1-cycle pulse when guest writes NVRAM
+	output            nv_dirty,           // 1-cycle pulse when guest writes NVRAM or an OSD patch changed it
+	output            nv_owned,           // 1 = the mounted file held a valid NVRAM image or was blank (safe to auto-save)
 	// debug
 	output      [7:0] dbg_last_reg        // last register address accessed
 );
@@ -250,6 +257,19 @@ reg        nv_in_load  = 1'b0;
 reg        nv_magic_ok = 1'b0;
 reg  [7:0] nv_ck_hi    = 8'd0, nv_ck_lo = 8'd0;
 
+reg        ld_all00    = 1'b0, ld_allff = 1'b0;   // the bytes loaded so far are all $00 / all $FF
+
+// OSD patch of a valid persisted image (see "Reset behaviour" above)
+reg  [1:0] osd_ram_q  = 2'd0;     // the OSD values the image last reflected
+reg        osd_pot_q  = 1'b0;
+reg [95:0] osd_boot_q = 96'd0;
+reg        cr_q       = 1'b0;     // config_reset, delayed: its falling edge
+reg  [2:0] pat_sel    = 3'd0;     // fields to patch: [0] SIMM, [1] POT, [2] boot command
+reg        pat_run    = 1'b0;     // reading bytes 0..31
+reg        pat_v      = 1'b0;     // ram_q holds byte pat_kd: write it back (merged)
+reg  [4:0] pat_k      = 5'd0, pat_kd = 5'd0;
+reg        pat_done   = 1'b0;     // 1-cycle pulse: patch written
+
 reg        bld_run = 1'b1;        // FPGA configuration builds the image ...
 reg        bld_all = 1'b1;        // ... and clears bank 2 as well
 reg  [5:0] bld_k   = 6'd0;
@@ -290,8 +310,15 @@ wire  [7:0] bld_img   = img_byte(bld_k[4:0], ram_cfg, pot_on, boot_cmd);
 wire  [7:0] bld_d     = bld_k[5]              ? 8'h00 :
                         (bld_k[4:0] == 5'd30) ? ~chk_sum[15:8] :
                         (bld_k[4:0] == 5'd31) ? ~chk_sum[7:0] : bld_img;
-wire  [7:0] chk_byte  = nv_wr ? nv_wdata : bld_img;
-wire        chk_odd   = nv_wr ? nv_addr[0] : bld_k[0];
+wire        pat_hit   = (pat_sel[0] && (pat_kd == 5'd10 || pat_kd == 5'd11)) ||
+                        (pat_sel[1] &&  pat_kd == 5'd14) ||
+                        (pat_sel[2] &&  pat_kd >= 5'd18 && pat_kd <= 5'd29);
+wire  [7:0] pat_d     = (pat_kd == 5'd30) ? ~chk_sum[15:8] :
+                        (pat_kd == 5'd31) ? ~chk_sum[7:0]  :
+                        pat_hit ? img_byte(pat_kd, ram_cfg, pot_on, boot_cmd) : ram_q;
+wire  [7:0] chk_byte  = nv_wr ? nv_wdata : pat_v ? pat_d : bld_img;
+wire        chk_odd   = nv_wr ? nv_addr[0] : pat_v ? pat_kd[0] : bld_k[0];
+wire  [2:0] osd_chg   = {boot_cmd != osd_boot_q, pot_on != osd_pot_q, ram_cfg != osd_ram_q};
 wire [15:0] chk_add   = chk_odd ? {8'h00, chk_byte} : {chk_byte, 8'h00};
 wire [16:0] chk_s     = {1'b0, chk_sum} + {1'b0, chk_add};
 wire [15:0] chk_f     = chk_s[15:0] + {15'd0, chk_s[16]};   // end-around carry
@@ -299,6 +326,8 @@ wire        nv_chk_ok = nv_magic_ok && (~chk_sum != 16'h0000) &&
                         ({nv_ck_hi, nv_ck_lo} == ~chk_sum);
 
 always @(posedge clk) begin
+	cr_q     <= config_reset;
+	pat_done <= 1'b0;
 	if (!nv_present) begin
 		nv_valid   <= 1'b0;
 		nv_in_load <= 1'b0;
@@ -306,6 +335,10 @@ always @(posedge clk) begin
 	if (nv_present && nv_load_start) begin
 		nv_in_load  <= 1'b1;
 		nv_magic_ok <= 1'b0;
+		ld_all00    <= 1'b1;
+		ld_allff    <= 1'b1;
+		pat_run     <= 1'b0;
+		pat_v       <= 1'b0;
 		nv_ck_hi    <= 8'd0;
 		nv_ck_lo    <= 8'd0;
 		chk_sum     <= 16'd0;
@@ -313,7 +346,13 @@ always @(posedge clk) begin
 	end
 	else if (nv_present && nv_load_done) begin
 		nv_in_load <= 1'b0;
-		nv_valid   <= nv_chk_ok;
+		// a blank file (all $00 / all $FF) is initialized below and is then
+		// as good as a valid one; a corrupt file is rebuilt in the FPGA but
+		// not owned, so it is never auto-saved over (it may not be NVRAM)
+		nv_valid   <= nv_chk_ok || ld_all00 || ld_allff;
+		osd_ram_q  <= ram_cfg;
+		osd_pot_q  <= pot_on;
+		osd_boot_q <= boot_cmd;
 		if (nv_chk_ok) begin
 			bld_run <= 1'b0;
 			bld_all <= 1'b0;
@@ -326,6 +365,8 @@ always @(posedge clk) begin
 		end
 	end
 	else if (nv_present && nv_wr) begin
+		if (nv_wdata != 8'h00) ld_all00 <= 1'b0;
+		if (nv_wdata != 8'hFF) ld_allff <= 1'b0;
 		if (nv_addr == 6'd0)  nv_magic_ok <= (nv_wdata[7:4] == 4'h9);
 		if (nv_addr < 6'd30)  chk_sum     <= chk_f;
 		if (nv_addr == 6'd30) nv_ck_hi    <= nv_wdata;
@@ -338,6 +379,32 @@ always @(posedge clk) begin
 			bld_k   <= 6'd0;
 			chk_sum <= 16'd0;
 		end
+		pat_run <= 1'b0;
+		pat_v   <= 1'b0;
+	end
+	else if (cr_q) begin
+		// config_reset fell: the OSD values are stable now.  A valid
+		// persisted image gets the fields whose OSD option changed.
+		if (nv_present && nv_valid && !nv_in_load && !bld_run && osd_chg != 3'd0) begin
+			pat_sel <= osd_chg;
+			pat_run <= 1'b1;
+			pat_k   <= 5'd0;
+			chk_sum <= 16'd0;
+		end
+		osd_ram_q  <= ram_cfg;
+		osd_pot_q  <= pot_on;
+		osd_boot_q <= boot_cmd;
+	end
+	else if (pat_run || pat_v) begin
+		// read byte pat_k, then write byte pat_kd (merged) one clock later
+		pat_v  <= pat_run;
+		pat_kd <= pat_k;
+		if (pat_run) begin
+			pat_k <= pat_k + 5'd1;
+			if (pat_k == 5'd31) pat_run <= 1'b0;
+		end
+		if (pat_v && pat_kd < 5'd30) chk_sum <= chk_f;
+		if (pat_v && pat_kd == 5'd31) pat_done <= 1'b1;
 	end
 	else if (bld_run) begin
 		if (bld_k < 6'd30) chk_sum <= chk_f;
@@ -369,11 +436,12 @@ wire       a_clk   = addr[5];                      // [P] RTC_ADDR_CLOCK
 wire [7:0] wr_byte = {sh[6:0], rtc_din};
 wire       commit  = step && (nph == 5'd16) && a_wr && !reset && !config_reset;
 
-assign ram_ra = {addr[6], addr[4:0]};
-assign ram_we = nv_wr ? 1'b1     : bld_run ? 1'b1  : (commit && !a_clk);
-assign ram_wa = nv_wr ? nv_addr  : bld_run ? bld_k : {addr[6], addr[4:0]};
-assign ram_wd = nv_wr ? nv_wdata : bld_run ? bld_d : wr_byte;
-assign nv_dirty = commit && !a_clk;
+assign ram_ra = pat_run ? {1'b0, pat_k} : {addr[6], addr[4:0]};
+assign ram_we = nv_wr ? 1'b1     : bld_run ? 1'b1  : pat_v ? 1'b1            : (commit && !a_clk);
+assign ram_wa = nv_wr ? nv_addr  : bld_run ? bld_k : pat_v ? {1'b0, pat_kd}  : {addr[6], addr[4:0]};
+assign ram_wd = nv_wr ? nv_wdata : bld_run ? bld_d : pat_v ? pat_d           : wr_byte;
+assign nv_dirty = (commit && !a_clk) || pat_done;
+assign nv_owned = nv_valid;
 
 //----------------------------------------------------------------------------
 // clock, alarm, status, control
