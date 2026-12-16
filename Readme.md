@@ -32,9 +32,9 @@ Changes since 20261010:
   buttons, Swap Alt/Win keys, a Network interface setting, and memory no
   larger than the SDRAM module.
 
-The current build meets timing on every clock, including HDMI (+0.211 ns HDMI
-setup, +1.605 ns `clk_cpu` setup, +0.229 ns worst hold, 39,951 of 41,910 ALMs,
-95%). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
+The current build meets timing on every clock, including HDMI (+0.629 ns HDMI
+setup, +1.033 ns `clk_cpu` setup, +0.171 ns worst hold, 39,748 of 41,910 ALMs,
+95%; Quartus 17.0.2, SEED 5). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
 NS 3.3 monitors, `playscore` plays Music Kit scores live, and DSP memory reads
 and writes pass `dsptest` in both 24 KB and 96 KB SRAM configurations.
 
@@ -392,7 +392,7 @@ and 31250 for MIDI).
 
 * No DSP serial port (SSI), no printer (its registers only), no ADB devices,
   no second display.
-* The FPGA uses 95% of its logic (39,951 of 41,910 ALMs in the current build),
+* The FPGA uses 95% of its logic (39,748 of 41,910 ALMs in the current build),
   so fitter results can still vary between seeds: a build is released only when
   it meets timing across every clock domain.
 
