@@ -61,7 +61,7 @@ module tc_vram
 	input      [20:2] wp_addr,
 	input       [3:0] wp_be,
 	input      [31:0] wp_data,
-	output            wq_room,        // at least two free slots
+	output            wq_room,        // at least three free slots
 
 	// the kept line, copied to clk_sys when a read completes (tc_machine
 	// answers later reads of it in one cycle, like the SDRAM bridge's line)
