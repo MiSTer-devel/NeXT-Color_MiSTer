@@ -255,13 +255,14 @@ module next_dsp_periph #(
             endcase
         end else begin
             case (a)
-                6'h28, 6'h29, 6'h2b, 6'h2e, 6'h31, 6'h3f: x_special = 1'b1;
+                6'h28, 6'h29, 6'h2b, 6'h2e, 6'h2f, 6'h31, 6'h3f: x_special = 1'b1;
                 default: x_special = 1'b0;
             endcase
         end
     endfunction
 
-    reg [15:0] rst_epoch = 16'd1;
+    reg [15:0] rst_epoch;
+    initial rst_epoch = 16'd1;
     reg        p_dirty;
     reg  [6:0] clr_idx;
     reg        clr_rd_q;
@@ -504,8 +505,9 @@ module next_dsp_periph #(
                 6'h28: rdv = {19'd0, v_hcr};
                 6'h29: rdv = {16'd0, v_hsr};
                 6'h2b: rdv = v_rtx;
-                6'h2e: rdv = 24'h000040;
-                6'h31: rdv = 24'h000003;
+                6'h2e: rdv = {16'd0, v_ssisr};
+                6'h2f: rdv = 24'd0;
+                6'h31: rdv = v_ssr;
                 default: rdv = v_ipr;
             endcase
         end
@@ -540,15 +542,17 @@ module next_dsp_periph #(
                     if (!v_crb[13] && perx_wdata[13]) v_wait_rx = 1'b1;
                     v_crb = perx_wdata;
                 end
-                6'h2e: if (ENABLE_SSI) begin           // TSR: dsp_core_ssi_writeTSR
+                6'h2e: begin                           // TSR: dsp_core_ssi_writeTSR
                     v_ssisr[6] = 1'b0;
-                    v_strx = 1'b0;
+                    if (ENABLE_SSI) v_strx = 1'b0;
                 end
-                6'h2f: if (ENABLE_SSI) begin           // TX: dsp_core_ssi_writeTX
+                6'h2f: begin                           // TX: dsp_core_ssi_writeTX
                     v_ssisr[6] = 1'b0;
-                    v_strx = 1'b0;
-                    v_tx = perx_wdata;
-                    if (v_hs_frame) v_txvalid = 1'b1;  // SC2(1) to the crossbar
+                    if (ENABLE_SSI) begin
+                        v_strx = 1'b0;
+                        v_tx = perx_wdata;
+                        if (v_hs_frame) v_txvalid = 1'b1;  // SC2(1) to the crossbar
+                    end
                 end
                 6'h3f: v_ipr = perx_wdata;
                 6'h3e: if (ENABLE_SSI) v_bcr = perx_wdata;
@@ -576,7 +580,7 @@ module next_dsp_periph #(
                     end
                 end
                 6'h30: if (ENABLE_SSI) v_scr = perx_wdata;
-                6'h31: if (ENABLE_SSI) v_ssr = perx_wdata;
+                6'h31: v_ssr = perx_wdata;
                 6'h32: if (ENABLE_SSI) v_sccr = perx_wdata;
                 default: ;                             // backing store
             endcase
@@ -635,11 +639,11 @@ module next_dsp_periph #(
             scr <= v_scr; ssr <= v_ssr; sccr <= v_sccr;
             bcr <= v_bcr; pcddr <= v_pcddr; pcd <= v_pcd;
         end else begin
-            cra <= 24'd0; crb <= 24'd0; ssi_tx <= 24'd0; ssi_rx <= 24'd0; ssisr <= 8'h40;
+            cra <= 24'd0; crb <= 24'd0; ssi_tx <= 24'd0; ssi_rx <= 24'd0; ssisr <= {1'b0, v_ssisr[6], 6'd0};
             ssi_tval <= 25'd0; ssi_rval <= 24'd0; wait_tx <= 1'b1; wait_rx <= 1'b1;
             hs_frame <= 1'b0; st_srcv <= 1'b0; st_strx <= 1'b0;
             ssi_tx_valid <= 1'b0; ssi_hs_play_req <= 1'b0;
-            scr <= 24'd0; ssr <= 24'd0; sccr <= 24'd0;
+            scr <= 24'd0; ssr <= v_ssr; sccr <= 24'd0;
             bcr <= 24'd0; pcddr <= 24'd0; pcd <= 24'd0;
         end
         ipr <= v_ipr;

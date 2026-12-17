@@ -188,6 +188,49 @@ initial begin
 	else $display("ok: DSP reset -> ICR 00 CVR 12 ISR 06 IVR 0F");
 	if (dut.running) begin $display("FAIL: running after DSP reset"); errors = errors + 1; end
 
+	// SSI/SCI stub fidelity with ENABLE_SSI=0:
+	//   SSISR ($FFEE) starts at $40, clears TDE on TX ($FFEF) write;
+	//   RX ($FFEF) reads 0 (does not fall through to u_pstore);
+	//   SSR ($FFF1) starts at $00 and becomes $03 after RESET ($000084).
+	begin : ssi_stub_chk
+		reg [23:0] p2 [0:28];
+		p2[0]  = 24'h54f000; p2[1]  = 24'h00ffee;   // MOVE X:$FFEE,A1  (SSISR -> $40)
+		p2[2]  = 24'h0aa981; p2[3]  = 24'h000002;   // JCLR #1,X:$FFE9,2
+		p2[4]  = 24'h547000; p2[5]  = 24'h00ffeb;   // MOVE A1,X:$FFEB
+		p2[6]  = 24'h54f000; p2[7]  = 24'h00fff1;   // MOVE X:$FFF1,A1  (SSR -> $00)
+		p2[8]  = 24'h0aa981; p2[9]  = 24'h000008;
+		p2[10] = 24'h547000; p2[11] = 24'h00ffeb;
+		p2[12] = 24'h0aa980; p2[13] = 24'h00000c;   // JCLR #0,X:$FFE9,12
+		p2[14] = 24'h54f000; p2[15] = 24'h00ffeb;   // MOVE X:$FFEB,A1  ($CAFE77)
+		p2[16] = 24'h547000; p2[17] = 24'h00ffef;   // MOVE A1,X:$FFEF  (SSI TX)
+		p2[18] = 24'h54f000; p2[19] = 24'h00ffee;   // MOVE X:$FFEE,A1  (SSISR -> $00)
+		p2[20] = 24'h0aa981; p2[21] = 24'h000014;
+		p2[22] = 24'h547000; p2[23] = 24'h00ffeb;
+		p2[24] = 24'h54f000; p2[25] = 24'h00ffef;   // MOVE X:$FFEF,A1  (SSI RX -> $00)
+		p2[26] = 24'h0aa981; p2[27] = 24'h00001a;
+		p2[28] = 24'h547000;
+		scr2 = 32'h9000_0020; cyc(3);
+		for (i = 0; i < 29; i = i + 1) wr(1'b1, 4'b0111, {8'd0, p2[i]});
+		wr(1'b1, 4'b0111, {8'd0, 24'h00ffeb});
+		wr(1'b1, 4'b0111, {8'd0, 24'h000084});       // RESET
+		wr(1'b1, 4'b0111, {8'd0, 24'h54f000});       // MOVE X:$FFF1,A1  (SSR -> $03)
+		wr(1'b1, 4'b0111, {8'd0, 24'h00fff1});
+		wr(1'b1, 4'b0111, {8'd0, 24'h0aa981});
+		wr(1'b1, 4'b0111, {8'd0, 24'h000021});
+		wr(1'b1, 4'b0111, {8'd0, 24'h547000});
+		wr(1'b1, 4'b0111, {8'd0, 24'h00ffeb});
+		wr(1'b1, 4'b0111, {8'd0, 24'h0c0026});       // JMP self
+		wr(1'b0, 4'b1000, 32'h0800_0000);            // ICR HF0
+		cyc(10);
+		wr(1'b0, 4'b1000, 32'h0000_0000);
+		rx(24'h000040);                              // SSISR initial TDE=1
+		rx(24'h000000);                              // SSR initial = 0
+		tx(24'hCAFE77);                              // written to X:$FFEF
+		rx(24'h000000);                              // SSISR TDE cleared
+		rx(24'h000000);                              // RX reads 0, not $CAFE77
+		rx(24'h000003);                              // SSR after RESET = 3
+	end
+
 	if (errors == 0) $display("PASS");
 	else $display("FAILED: %0d errors", errors);
 	$finish;
