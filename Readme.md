@@ -27,14 +27,14 @@ Changes since 20261010:
 * a 16-entry KMS keyboard FIFO, AT&T 7213 IEEE 802.3 multicast filtering and
   RX deferral, persistent 64-byte MCCS1850 NVRAM on SD slot 6, an `ascal`
   pipeline fix for HDMI timing (`docs/ascal-timing-fix.md`), and Cyclone V
-  area optimizations reducing logic utilization to 95%;
+  area optimizations reducing logic utilization to 96%;
 * the standard OSD layout (settings applied at reset), Power key and NMI
   buttons, Swap Alt/Win keys, a Network interface setting, and memory no
   larger than the SDRAM module.
 
-The current build meets timing on every clock, including HDMI (+0.211 ns HDMI
-setup, +1.605 ns `clk_cpu` setup, +0.229 ns worst hold, 39,951 of 41,910 ALMs,
-95%). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
+The current build meets timing on every clock, including HDMI (+0.368 ns HDMI
+setup, +1.148 ns `clk_cpu` setup, +0.205 ns worst hold, 40,067 of 41,910 ALMs,
+96%; Quartus 17.0.2, SEED 5). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
 NS 3.3 monitors, `playscore` plays Music Kit scores live, and DSP memory reads
 and writes pass `dsptest` in both 24 KB and 96 KB SRAM configurations.
 
@@ -392,7 +392,7 @@ and 31250 for MIDI).
 
 * No DSP serial port (SSI), no printer (its registers only), no ADB devices,
   no second display.
-* The FPGA uses 95% of its logic (39,951 of 41,910 ALMs in the current build),
+* The FPGA uses 96% of its logic (40,067 of 41,910 ALMs in the current build),
   so fitter results can still vary between seeds: a build is released only when
   it meets timing across every clock domain.
 
