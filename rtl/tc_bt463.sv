@@ -141,13 +141,8 @@ always @(posedge clk) begin : host_seq
 		2'd2: begin                                  // control data
 			case (addr[11:8])
 			4'h1: begin                              // cursor colours (ramdac.c:112-129)
-				if (we) begin
-					if (addr[7:2] == 6'd0) begin
-						if (idx == 2'd2) begin idx <= 0; addr <= (addr + 12'd1) & 12'hFFF; end
-						else idx <= idx + 2'd1;
-					end
-				end else if (addr[7:1] == 7'd0) begin
-					rb = cq;
+				if (!we && addr[7:2] == 6'd0) rb = cq;
+				if (addr[7:2] == 6'd0) begin
 					if (idx == 2'd2) begin idx <= 0; addr <= (addr + 12'd1) & 12'hFFF; end
 					else idx <= idx + 2'd1;
 				end

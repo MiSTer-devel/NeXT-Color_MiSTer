@@ -406,6 +406,19 @@ initial begin : test
 	rd32(R_KMDATA, q); check(q == 32'h010001FF, $sformatf("deferred mouse event %08x", q));
 	key(0, PS2_A, 0);      expect_ev(kev(0, 1, NK_a), "'a' break after mouse");
 
+	// queued key in FIFO while keyboard polling is masked must not block mouse
+	key(0, PS2_A, 1);                                  // lands in kmdata
+	key(0, PS2_A, 0);                                  // lands in kfifo (!kf_empty)
+	rom_send_cmd(8'hC6, 32'h11111100);                 // poll mouse (1) only, mask keyboard (0)
+	rd32(R_KMDATA, q); check(q == kev(0, 0, NK_a), "masked-kbd test: drain head key from kmdata");
+	repeat (4) @(negedge clk);
+	rd32(R_SND, q);    check(!q[22], "masked-kbd test: queued key held while kbd_polled=0");
+	mouse_pkt(8'h08, 8'd1, 8'd0);
+	rd32(R_SND, q);    check(q[22], "masked-kbd test: mouse event delivered despite queued key");
+	rd32(R_KMDATA, q); check(q == 32'h010001FF, $sformatf("masked-kbd test: mouse data %08x", q));
+	rom_send_cmd(8'hC6, 32'h01FFFFF6);                 // restore keyboard + mouse polling
+	expect_ev(kev(0, 1, NK_a), "masked-kbd test: queued key drains once kbd_polled=1");
+
 	// --- NMI: Command-Command-` (KMS_MAGIC_NMI_LR) ----------------------------
 	key(1, PS2_LWIN, 1);   expect_ev(kev(MOD_LCMD, 0, 7'h00), "L-Win = L-Command");
 	key(1, PS2_RWIN, 1);   expect_ev(kev(MOD_LCMD | MOD_RCMD, 0, 7'h00), "R-Win = R-Command");

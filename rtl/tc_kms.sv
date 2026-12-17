@@ -411,8 +411,8 @@ wire [15:0] mouse16 = {mouse_field(mouse_dy), ~ps2_mouse[1],
 wire unused_mouse = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:2]};  // overflow, middle, bit 3
 /* verilator lint_on UNUSEDSIGNAL */
 
-// the unread KM message is a keyboard event or queued keys wait: mouse waits
-wire kbd_event_pending = (st_km[6] && kmdata[31:24] == 8'h10) || !kf_empty;
+// the unread KM message is a keyboard event or polled queued keys wait: mouse waits
+wire kbd_event_pending = (st_km[6] && kmdata[31:24] == 8'h10) || (!kf_empty && kbd_polled);
 
 // $0200E004 as it reads after this write (byte-lane merge)
 wire [31:0] data_w = {be[3] ? wdata[31:24] : kms_data[31:24],

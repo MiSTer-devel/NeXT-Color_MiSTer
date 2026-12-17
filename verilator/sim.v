@@ -487,6 +487,8 @@ always @(posedge clk_sys) begin
 		sd_buff_addr <= 0;
 		sd_rd_end    <= q_bytes - 14'd1;
 		sd_win       <= (q_lba >= WIN_BASE);
+		sd_slot      <= q_unit;
+		sd_blk       <= q_lba;
 		if (q_lba >= WIN_BASE)
 			sd_hr = host_fill({29'd0, q_unit}, q_lba, {18'd0, q_bytes});
 		else begin
@@ -499,14 +501,20 @@ always @(posedge clk_sys) begin
 	end
 	else if (m_ack && sd_rd_act) begin
 		if (!sd_buff_wr) begin
-			sd_buff_dout <= sd_win ? host_byte({18'd0, sd_buff_addr}) : disk_byte({18'd0, sd_buff_addr});
+			sd_buff_dout <= sd_win ? host_byte({18'd0, sd_buff_addr}) : disk_byte({23'd0, sd_buff_addr[8:0]});
 			sd_buff_wr   <= 1;
 			if (sd_buff_addr == sd_rd_end) begin
 				m_ack     <= 0;
 				sd_rd_act <= 0;
 			end
 		end
-		else if (sd_buff_addr != sd_rd_end) sd_buff_addr <= sd_buff_addr + 1'd1;
+		else if (sd_buff_addr != sd_rd_end) begin
+			sd_buff_addr <= sd_buff_addr + 1'd1;
+			if (!sd_win && sd_buff_addr[8:0] == 9'h1FF) begin
+				sd_blk <= sd_blk + 32'd1;
+				sd_hr = disk_read({29'd0, sd_slot}, sd_blk + 32'd1);
+			end
+		end
 	end
 	else if (sd_idle && q_wr && hl_ok) begin
 		m_ack        <= 1;
