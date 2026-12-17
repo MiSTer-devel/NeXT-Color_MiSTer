@@ -241,7 +241,6 @@ always @(posedge clk) begin
 	nv_rdata <= nvram[nv_addr];
 end
 
-/* verilator lint_off PROCASSINIT */
 //----------------------------------------------------------------------------
 // persistent NVRAM load validation + default image builder (shared checksum)
 //
@@ -252,28 +251,52 @@ end
 // 16-bit accumulator (chk_sum) serves both load validation and default builds.
 //----------------------------------------------------------------------------
 
-reg        nv_valid    = 1'b0;
-reg        nv_in_load  = 1'b0;
-reg        nv_magic_ok = 1'b0;
-reg  [7:0] nv_ck_hi    = 8'd0, nv_ck_lo = 8'd0;
+reg        nv_valid;
+reg        nv_in_load;
+reg        nv_magic_ok;
+reg  [7:0] nv_ck_hi, nv_ck_lo;
 
-reg        ld_all00    = 1'b0, ld_allff = 1'b0;   // the bytes loaded so far are all $00 / all $FF
+reg        ld_all00, ld_allff;   // the bytes loaded so far are all $00 / all $FF
 
 // OSD patch of a valid persisted image (see "Reset behaviour" above)
-reg  [1:0] osd_ram_q  = 2'd0;     // the OSD values the image last reflected
-reg        osd_pot_q  = 1'b0;
-reg [95:0] osd_boot_q = 96'd0;
-reg        cr_q       = 1'b0;     // config_reset, delayed: its falling edge
-reg  [2:0] pat_sel    = 3'd0;     // fields to patch: [0] SIMM, [1] POT, [2] boot command
-reg        pat_run    = 1'b0;     // reading bytes 0..31
-reg        pat_v      = 1'b0;     // ram_q holds byte pat_kd: write it back (merged)
-reg  [4:0] pat_k      = 5'd0, pat_kd = 5'd0;
-reg        pat_done   = 1'b0;     // 1-cycle pulse: patch written
+reg  [1:0] osd_ram_q;            // the OSD values the image last reflected
+reg        osd_pot_q;
+reg [95:0] osd_boot_q;
+reg        cr_q;                 // config_reset, delayed: its falling edge
+reg  [2:0] pat_sel;              // fields to patch: [0] SIMM, [1] POT, [2] boot command
+reg        pat_run;              // reading bytes 0..31
+reg        pat_v;                // ram_q holds byte pat_kd: write it back (merged)
+reg  [4:0] pat_k, pat_kd;
+reg        pat_done;             // 1-cycle pulse: patch written
 
-reg        bld_run = 1'b1;        // FPGA configuration builds the image ...
-reg        bld_all = 1'b1;        // ... and clears bank 2 as well
-reg  [5:0] bld_k   = 6'd0;
-reg [15:0] chk_sum = 16'd0;
+reg        bld_run;              // FPGA configuration builds the image ...
+reg        bld_all;              // ... and clears bank 2 as well
+reg  [5:0] bld_k;
+reg [15:0] chk_sum;
+
+initial begin
+	nv_valid    = 1'b0;
+	nv_in_load  = 1'b0;
+	nv_magic_ok = 1'b0;
+	nv_ck_hi    = 8'd0;
+	nv_ck_lo    = 8'd0;
+	ld_all00    = 1'b0;
+	ld_allff    = 1'b0;
+	osd_ram_q   = 2'd0;
+	osd_pot_q   = 1'b0;
+	osd_boot_q  = 96'd0;
+	cr_q        = 1'b0;
+	pat_sel     = 3'd0;
+	pat_run     = 1'b0;
+	pat_v       = 1'b0;
+	pat_k       = 5'd0;
+	pat_kd      = 5'd0;
+	pat_done    = 1'b0;
+	bld_run     = 1'b1;
+	bld_all     = 1'b1;
+	bld_k       = 6'd0;
+	chk_sum     = 16'd0;
+end
 
 function automatic [15:0] simm_word(input [1:0] cfg);
 	case (cfg)
@@ -420,13 +443,24 @@ end
 // serial interface
 //----------------------------------------------------------------------------
 
-reg        ce_q = 1'b0, clk_q = 1'b0, pk_q = 1'b0;
-reg  [4:0] phase = 5'd0;          // [P] 'phase': falling edges seen, 0..16
-reg  [7:0] addr = 8'd0;           // [P] 'rtc_addr' (bit 7 = write)
-reg  [7:0] sh = 8'd0;             // read shift / write accumulator ([P] 'rtc_val')
-reg        dout = 1'b0;
-reg        drive = 1'b0;
-reg  [7:0] last_reg = 8'd0;
+reg        ce_q, clk_q, pk_q;
+reg  [4:0] phase;                 // [P] 'phase': falling edges seen, 0..16
+reg  [7:0] addr;                  // [P] 'rtc_addr' (bit 7 = write)
+reg  [7:0] sh;                    // read shift / write accumulator ([P] 'rtc_val')
+reg        dout;
+reg        drive;
+reg  [7:0] last_reg;
+initial begin
+	ce_q     = 1'b0;
+	clk_q    = 1'b0;
+	pk_q     = 1'b0;
+	phase    = 5'd0;
+	addr     = 8'd0;
+	sh       = 8'd0;
+	dout     = 1'b0;
+	drive    = 1'b0;
+	last_reg = 8'd0;
+end
 
 wire       step    = rtc_ce & clk_q & ~rtc_clk;    // [P] sysReg.c:441
 wire       ce_rise = rtc_ce & ~ce_q;               // [P] sysReg.c:438
@@ -450,15 +484,31 @@ assign nv_owned = nv_valid;
 localparam integer PW   = (CLK_HZ > 1) ? $clog2(CLK_HZ) : 1;
 localparam integer PMAX = CLK_HZ - 1;
 
-reg [PW-1:0] presc  = {PW{1'b0}};
-reg   [31:0] tcnt   = NEXT_START_SEC;   // the running seconds counter
-reg   [31:0] tlatch = NEXT_START_SEC;   // read latch, loaded at RTCE rising
-reg   [31:0] alarm  = 32'd0;
-reg          ts_q   = 1'b0;
-reg          seeded = 1'b0;
+reg [PW-1:0] presc;
+reg   [31:0] tcnt;                // the running seconds counter
+reg   [31:0] tlatch;              // read latch, loaded at RTCE rising
+reg   [31:0] alarm;
+reg          ts_q;
+reg          seeded;
 
-reg ctl_start = 1'b1, ctl_ar = 1'b0, ctl_alen = 1'b0, ctl_lbe = 1'b0;
-reg st_firstup = 1'b0, st_lbat = 1'b0, st_alarm = 1'b0, st_pdown = 1'b0;
+reg ctl_start, ctl_ar, ctl_alen, ctl_lbe;
+reg st_firstup, st_lbat, st_alarm, st_pdown;
+initial begin
+	presc      = {PW{1'b0}};
+	tcnt       = NEXT_START_SEC;
+	tlatch     = NEXT_START_SEC;
+	alarm      = 32'd0;
+	ts_q       = 1'b0;
+	seeded     = 1'b0;
+	ctl_start  = 1'b1;
+	ctl_ar     = 1'b0;
+	ctl_alen   = 1'b0;
+	ctl_lbe    = 1'b0;
+	st_firstup = 1'b0;
+	st_lbat    = 1'b0;
+	st_alarm   = 1'b0;
+	st_pdown   = 1'b0;
+end
 
 wire st_int  = (st_alarm & ctl_alen) | (st_lbat & ctl_lbe) | st_firstup | st_pdown;
 wire sec_end = (presc == PMAX[PW-1:0]);
@@ -597,6 +647,5 @@ assign rtc_dout     = dout;
 assign rtc_drive    = drive;
 assign power_int    = st_int;
 assign dbg_last_reg = last_reg;
-/* verilator lint_on PROCASSINIT */
 
 endmodule

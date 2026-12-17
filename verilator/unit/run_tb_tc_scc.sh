@@ -13,8 +13,9 @@ RTL=("$ROOT/rtl/z8530_scc.sv" "$ROOT/rtl/tc_scc.sv")
 TB="$ROOT/verilator/unit/tb_tc_scc.sv"
 
 echo "== lint (verilator)"
+PAI=(); verilator -Wno-PROCASSINIT -E /dev/null >/dev/null 2>&1 && PAI=(-Wno-PROCASSINIT)
 verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	-Wno-PINCONNECTEMPTY -Wno-EOFNEWLINE -Wno-SYNCASYNCNET -Wno-PROCASSINIT \
+	-Wno-PINCONNECTEMPTY -Wno-EOFNEWLINE -Wno-SYNCASYNCNET "${PAI[@]}" \
 	--top-module tc_scc "${RTL[@]}"
 
 echo "== verilator"
