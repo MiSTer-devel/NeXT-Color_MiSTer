@@ -446,9 +446,9 @@ built `.rbf` combines all of these, so it is distributed under the GPL v3.
 ### Build switches in `NeXT-Color.qsf`
 
 The MiSTer framework (`sys/`) and the CPU core have compile-time switches.
-`sys/` is the stock framework except for two added switches
-(`MISTER_DISABLE_VGA_OSD` and `MISTER_DISABLE_SHADOWMASK`, below); keep them
-when updating `sys/`. This core sets these:
+`sys/` is the stock framework except for one added switch
+(`MISTER_DISABLE_VGA_OSD`, below); keep it when updating `sys/`. This core
+sets these:
 
 | Switch | Set | What it does |
 |---|---|---|
@@ -456,7 +456,6 @@ when updating `sys/`. This core sets these:
 | `MISTER_DISABLE_ALSA` | yes (since the first build, from the MacQuadra800 recipe) | Removes the path that mixes Linux-side (ALSA) audio into the core's audio output; the NeXT's own sound is not affected |
 | `MISTER_DISABLE_YC` | yes (2026-09-27) | Removes the composite / S-Video (Y/C) encoder of the analog output. The NeXT picture has a 61.3 kHz line rate (1120x832 at 68.4 Hz), which no composite or S-Video input can show, so the encoder never had a use here; its logic and multipliers are freed |
 | `MISTER_DISABLE_VGA_OSD` | yes (2026-09-27) | No OSD menu on the analog output; HDMI keeps its OSD. Not a stock switch: `sys/sys_top.v` carries it from MacQuadra800_MiSTer's `sys/` (the analog video passes straight through, and the core's OSD-open input reads 0, which this core does not use). Frees ~514 ALMs |
-| `MISTER_DISABLE_SHADOWMASK` | yes | Removes the CRT shadowmask overlay module on the HDMI path in `sys/sys_top.v` (unneeded on a flat 1120x832 workstation display), freeing ALMs and M10Ks |
 | `NEXT_NO_DSP` | no (on 2026-09-28 .. 2026-10-22) | Leaves the DSP56001 out; its registers read 0 |
 | `NEXT_DSP_ARM` | no | The DSP on the ARM (`rtl/tc_dsp.sv` + a Main from `next-color` with the DSP) instead of `rtl/tc_dsp56k.sv` in the FPGA |
 | `AP040_EXPERIMENTAL_XSTORE`, `AP040_EXPERIMENTAL_LEA` | yes | 68040 core options, as in the validated MacQuadra800 build: stores that cross a data-cache line, and a faster LEA/PEA address path |
@@ -512,7 +511,6 @@ MISTER_DISABLE_ADAPTIVE  | Disables adaptive scan lines
 MISTER_DISABLE_YC        | Disables the Y/C (composite / S-Video) output
 MISTER_DISABLE_ALSA      | Disables mixing Linux (ALSA) audio into the core's audio output
 MISTER_DISABLE_VGA_OSD   | No OSD on the analog output (added to this core's sys/, from MacQuadra800_MiSTer)
-MISTER_DISABLE_SHADOWMASK| Disables the HDMI shadowmask overlay (added to this core's sys/)
 MISTER_FB_PALETTE        | Framebuffer palette
 
 

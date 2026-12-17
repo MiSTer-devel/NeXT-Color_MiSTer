@@ -17,14 +17,77 @@ module next_audio_adc #(
 	output reg signed [15:0] audio_in
 );
 
-wire [11:0] raw;
-wire        raw_sync;
-ltc2308 #(
-	.NUM_CH(1), .ADC_RATE(8012*8), .CLK_RATE(CLK_REAL_HZ),
-	.SCK_DIV(2), .CONV_WAIT_NS(2000), .LONG_CONVST(1)
-) adc (
-	.clk(clk), .reset(reset), .ADC_BUS(ADC_BUS), .dout(raw), .dout_sync(raw_sync)
-);
+localparam [31:0] ADC_RATE = 32'(8012 * 8);
+localparam [63:0] TCONV64  = (64'(CLK_REAL_HZ) * 64'd2000 + 64'd999999999) / 64'd1000000000;
+localparam  [7:0] TCONV    = TCONV64[7:0];
+
+reg  [11:0] raw;
+reg         raw_sync;
+reg         adc_sck;
+reg         adc_convst;
+reg   [5:0] adc_cfg;
+reg  [31:0] adc_sum;
+reg   [7:0] adc_tconv;
+reg   [3:0] adc_bitcnt;
+reg  [10:0] adc_in;
+reg         adc_div;
+
+wire        adc_sdi      = ADC_BUS[2];
+wire [31:0] adc_next_sum = adc_sum + ADC_RATE;
+assign ADC_BUS[3] = adc_sck;
+assign ADC_BUS[1] = adc_cfg[5];
+assign ADC_BUS[0] = adc_convst;
+
+always @(posedge clk) begin
+	if (reset) begin
+		adc_sum    <= 32'd0;
+		adc_tconv  <= 8'd0;
+		adc_bitcnt <= 4'd0;
+		adc_sck    <= 1'b0;
+		adc_cfg    <= 6'd0;
+		adc_convst <= 1'b0;
+		adc_div    <= 1'b0;
+		adc_in     <= 11'd0;
+		raw        <= 12'd0;
+		raw_sync   <= 1'b0;
+	end else begin
+		adc_sum <= adc_next_sum;
+		if (adc_next_sum >= CLK_REAL_HZ) begin
+			adc_sum    <= adc_next_sum - CLK_REAL_HZ;
+			adc_tconv  <= TCONV;
+			adc_convst <= 1'b1;
+			adc_bitcnt <= 4'd12;
+			adc_cfg    <= 6'b100010;
+			raw_sync   <= ~raw_sync;
+		end
+
+		if (adc_tconv != 8'd0) begin
+			adc_tconv <= adc_tconv - 8'd1;
+			if (adc_tconv == 8'd1) begin
+				adc_convst <= 1'b0;
+				adc_div    <= 1'b1;
+			end
+		end else if (adc_bitcnt != 4'd0 || adc_sck) begin
+			if (adc_div) begin
+				adc_div <= 1'b0;
+			end else begin
+				adc_div <= 1'b1;
+				adc_sck <= ~adc_sck;
+				if (adc_sck) begin
+					adc_cfg <= {adc_cfg[4:0], 1'b0};
+				end else begin
+					adc_in     <= {adc_in[9:0], adc_sdi};
+					adc_bitcnt <= adc_bitcnt - 4'd1;
+					if (adc_bitcnt == 4'd1)
+						raw <= {adc_in, adc_sdi};
+				end
+			end
+		end else begin
+			adc_sck <= 1'b0;
+			adc_div <= 1'b0;
+		end
+	end
+end
 
 reg               sync_d;
 reg         [1:0] warmup;
