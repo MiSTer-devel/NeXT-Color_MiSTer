@@ -257,8 +257,7 @@ integer sk;                      // reset scan index
 // out of range (targets 4..7 read 0).
 localparam [7:0] CD8 = {2'b00, CD_UNITS};
 
-/* verilator lint_off PROCASSINIT */
-reg  [7:0] disk_present_v = 0;
+reg  [7:0] disk_present_v;
 // The CD-ROM drive is always on the bus, with or without a medium (a
 // real drive, and Previous's SD_CD target: scsi.c SCSI_TestUnitReady).
 // NeXTSTEP probes the bus once, at boot, so a drive that only appeared
@@ -270,16 +269,25 @@ reg  [7:0] disk_present_v = 0;
 // not present, until the OSD mounts an image.  Without the eject state
 // the eject reported GOOD but the medium stayed, and NeXTSTEP kept asking
 // the user to eject it.
-reg  [7:0] ejected_v = 0;        // ejected by START STOP UNIT
+reg  [7:0] ejected_v;            // ejected by START STOP UNIT
 // the command FSM's eject/load request (one driver per register: the
 // mount block owns ejected_v, the FSM toggles eject_tog)
-reg        eject_tog = 0, eject_tog_q = 0;
-reg        eject_val = 0;
-reg  [2:0] eject_unit = 0;
-reg  [7:0] disk_ro_v = 0;
-/* verilator lint_on PROCASSINIT */
+reg        eject_tog, eject_tog_q;
+reg        eject_val;
+reg  [2:0] eject_unit;
+reg  [7:0] disk_ro_v;
 reg [31:0] img_blocks_v [0:N_UNITS-1];      // disk size in 512 byte blocks
-reg  [2:0] t_unit = 0;           // target the connected command addresses
+reg  [2:0] t_unit;               // target the connected command addresses
+initial begin
+	disk_present_v = 8'd0;
+	ejected_v      = 8'd0;
+	eject_tog      = 1'b0;
+	eject_tog_q    = 1'b0;
+	eject_val      = 1'b0;
+	eject_unit     = 3'd0;
+	disk_ro_v      = 8'd0;
+	t_unit         = 3'd0;
+end
 reg        win_act;              // a window transfer owns the CD-ROM slot
 reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
 wire [1:0] t_uidx = uidx(t_unit);
@@ -715,6 +723,7 @@ reg        sn_we, sn_info_we, sn_val;
 reg  [7:0] sn_code;
 reg [31:0] sn_info;
 
+/* verilator lint_off BLKSEQ */
 task automatic set_sense_noinfo;
 	input [7:0] code;
 	begin
@@ -736,7 +745,6 @@ task automatic set_sense_lba;
 	end
 endtask
 
-/* verilator lint_off BLKSEQ */
 task automatic esp_disconnect_reset;
 	begin
 		cmd_busy <= 0;

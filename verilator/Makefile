@@ -13,13 +13,14 @@ RTL  = ../rtl
 AP   = ../rtl/ap68040
 V_INC = +incdir+$(RTL) +incdir+$(RTL)/dsp56k +incdir+$(AP) +incdir+$(AP)/fpu +incdir+$(AP)/gen -I$(AP) -I$(AP)/fpu
 
+V_PAI := $(shell $(V) -Wno-PROCASSINIT -E /dev/null >/dev/null 2>&1 && echo -Wno-PROCASSINIT)
 V_DEFINE = +define+SIMULATION=1 \
 	--timescale-override 1ps/1ps -Wno-TIMESCALEMOD -I$(RTL)
 V_DEFINE += -Wno-fatal -Wno-WIDTH -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-IMPLICIT \
 	-Wno-PINMISSING -Wno-UNUSEDSIGNAL -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
 	-Wno-UNSIGNED -Wno-CMPCONST -Wno-LATCH -Wno-UNDRIVEN -Wno-MISINDENT \
 	-Wno-COMBDLY -Wno-INITIALDLY -Wno-SYNCASYNCNET -Wno-BLKLOOPINIT \
-	-Wno-MULTIDRIVEN -Wno-GENUNNAMED -Wno-BLKSEQ -Wno-DECLFILENAME -Wno-USEBEFOREDECL -Wno-PROCASSINIT
+	-Wno-MULTIDRIVEN -Wno-GENUNNAMED -Wno-BLKSEQ -Wno-DECLFILENAME -Wno-USEBEFOREDECL $(V_PAI)
 V_DEFINE += --timing
 # --unroll-count: loops over more than Verilator's default of 64 elements are
 # otherwise not unrolled and their delayed assignments silently dropped

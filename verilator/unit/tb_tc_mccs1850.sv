@@ -361,11 +361,11 @@ endtask
 
 // read the image back like the ROM and compare with keep[]: ok checksum
 task automatic check_keep(input string what);
-	integer i;
+	integer i, k_ok;
 	begin
-		nvram_read(ok);
+		nvram_read(k_ok);
 		checks = checks + 1;
-		if (!ok) fail($sformatf("%s: ROM rejects the checksum %h%h", what, got[30], got[31]));
+		if (!k_ok) fail($sformatf("%s: ROM rejects the checksum %h%h", what, got[30], got[31]));
 		for (i = 0; i < 30; i = i + 1)
 			expect8(got[i], keep[i], $sformatf("%s byte %0d", what, i));
 	end
