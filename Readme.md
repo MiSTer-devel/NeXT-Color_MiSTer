@@ -10,36 +10,49 @@ Changes since 20261010:
 * the CPU at 52 MHz (the pipelined AP68040 on a 26 MHz machine bus) with
   instruction and copyback data caches;
 * the DSP56001 in the FPGA (the Falcon_MiSTer DSP core), for Sound Kit and
-  Music Kit;
+  Music Kit, with switchable 24 KB (8K words) or 96 KB (32K words) external
+  SRAM;
+* 8,012 Hz mono G.711 mu-law sound input through the DE10-Nano's LTC2308 ADC
+  and TDMA channel 2, plus 44.1 kHz Redbook CD-ROM audio streaming mixed with
+  KMS sound output;
 * a Z8530 SCC with both serial ports (the Apple-Lisa_MiSTer chip): a
   serial login console on the MiSTer UART, and NeXTSTEP MIDI out to an
   MT32-pi;
-* faster memory: the bcopy CPU/memory path, SDRAM bank interleave and
-  paired 32-bit writes, and RAM misses started in the same clock;
-* an `ascal` pipeline fix for HDMI timing (`docs/ascal-timing-fix.md`);
+* faster memory and video: the bcopy CPU/memory path, SDRAM bank interleave
+  and paired 32-bit writes, RAM misses started in the same clock, 64-bit DDR3
+  VRAM write coalescing, and full 528-entry Bt463 RAMDAC storage;
+* shared floppy/SCSI DMA and 53C90 ESP fixes enabling full `bfd` floppy boot,
+  `fdform` floppy formatting, and `disk -F -i` / `BuildDisk.app` SCSI hard-disk
+  formatting and NeXTSTEP 3.3 installation;
+* a 16-entry KMS keyboard FIFO, AT&T 7213 IEEE 802.3 multicast filtering and
+  RX deferral, persistent 64-byte MCCS1850 NVRAM on SD slot 6, an `ascal`
+  pipeline fix for HDMI timing (`docs/ascal-timing-fix.md`), and Cyclone V
+  area optimizations reducing logic utilization to 96%;
 * the standard OSD layout (settings applied at reset), Power key and NMI
   buttons, Swap Alt/Win keys, a Network interface setting, and memory no
   larger than the SDRAM module.
 
-The current build meets timing on every clock, including HDMI, but the
-HDMI margin is thin (+0.019 ns setup, +0.117 ns hold, 41,321 ALMs). On
-hardware it boots NeXTSTEP 3.3. The DSP boots both NS 3.3 monitors,
-`playscore` plays Music Kit scores live, and DSP memory reads and writes
-pass `dsptest`.
+The current build meets timing on every clock, including HDMI (+0.368 ns HDMI
+setup, +1.148 ns `clk_cpu` setup, +0.205 ns worst hold, 40,067 of 41,910 ALMs,
+96%; Quartus 17.0.2, SEED 5). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
+NS 3.3 monitors, `playscore` plays Music Kit scores live, and DSP memory reads
+and writes pass `dsptest` in both 24 KB and 96 KB SRAM configurations.
 
 | Part | State |
 |---|---|
 | CPU | 68040 at 52 MHz on a 26 MHz machine bus (the pipelined AP68040), FPU, MMU. BenchPress Dhrystone 255 (25 MHz NeXTstation Color = 100) |
 | Memory | 16, 32 (default), 64 or 128 MB in SDRAM, no more than the SDRAM module |
-| Video | 1120x832 at 68.4 Hz, 12-bit colour (Bt463 palette, TMC timing) |
-| Keyboard and mouse | PS/2 keyboard and mouse as the NeXT keyboard (KMS) |
-| SCSI | Two hard disks and a CD-ROM drive (images on the SD card) |
-| Floppy | 2.88 MB drive (720K, 1.44M and 2.88M images) |
-| Ethernet | On the MiSTer's LAN (optional) |
-| Sound out | 16-bit stereo, 44.1 and 22.05 kHz |
-| DSP56001 | In the FPGA, 13 MIPS, 8K words of external RAM (see "Sound and DSP"); Sound Kit and Music Kit work |
+| Video | 1120x832 at 68.4 Hz, 12-bit colour (full 528-entry Bt463 RAMDAC + cursor/window regs, 64-bit QWORD VRAM write coalescing, TMC timing) |
+| Keyboard and mouse | PS/2 keyboard (16-entry MLAB event FIFO preventing key drops/overrun) and mouse as the NeXT keyboard (KMS) |
+| SCSI | Two hard disks (with `FORMAT UNIT` / `MODE SELECT` disk formatting & `.vhd` support) and a CD-ROM drive with 44.1 kHz Redbook CDDA streaming |
+| Floppy | 2.88 MB drive (720K, 1.44M and 2.88M images; `bfd` boot & `fdform` formatting) |
+| Ethernet | AT&T 7213 on the MiSTer's LAN (unicast, broadcast, IEEE 802.3 multicast, RX backpressure deferral) |
+| Sound out | 16-bit stereo, 44.1 and 22.05 kHz, mixed with Redbook CD-ROM audio |
+| Sound in | 8,012 Hz mono G.711 mu-law CODEC via DE10-Nano LTC2308 ADC + 321-tap FIR filter, TDMA channel 2, and KMS `$C7` digital loopback |
+| DSP56001 | In the FPGA, 13 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM; Sound Kit and Music Kit work |
 | Serial ports | Z8530 SCC, ports A and B (see "Serial and MIDI"): a 9600 baud login console on the MiSTer UART, MIDI to an MT32-pi |
-| Sound in, DSP serial port, printer, ADB | Not present |
+| NVRAM / RTC | Motorola MCCS1850 with persistent 64-byte NVRAM image mount & 1 s debounced auto-save on SD slot 6 |
+| DSP serial port, printer, ADB | Not present |
 
 * Design decisions: `docs/DECISIONS.md`. Hand-off state: the newest
   `RESUME-*.md`. ROM analysis (the RTL spec):
@@ -112,9 +125,9 @@ The menu follows the MiSTer OSD standard
 | Network interface | eth0 (default), None, eth1, macvlan or tap0: what the Turbo's Ethernet is wired to (see Network). None is a machine without a cable |
 | Machine > | P1: the **Power key** (NeXTSTEP's power-off panel, as F10) and **NMI (monitor)** (the ROM monitor, as F11) |
 | Video > | P2: **Aspect ratio** and **Scale**, how the scaler fits the picture (see Display) |
-| Input > | P3: **Swap Alt/Win keys** (see Keyboard and mouse) |
+| Input > | P3: **Swap Alt/Win keys** (see Keyboard and mouse) and **Audio input** (Silence (default) or ADC via LTC2308) |
 | Serial & MIDI > | P4: **Serial port on UART** (A (default) or B: the SCC port wired to the MiSTer UART) and the MT32-pi settings (see Serial and MIDI) |
-| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command) and **Self test** (On: the ROM tests the machine at power-on; Off: a faster start) |
+| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), and **NVRAM** (mount a 64- to 512-byte `.nvr`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
 | Changes pending | Shown while a changed setting is waiting for Apply and reset |
 | Apply and reset | Reset the machine with the current settings and close the OSD; the disk mounts stay |
 
@@ -122,8 +135,29 @@ The menu follows the MiSTer OSD standard
 else (Memory, Network interface, Video, Advanced) is taken at the next reset:
 Apply and reset, the MiSTer's reset button or the next core start. Until then
 "Changes pending" shows. The keyboard's reset (Win+Alt+keypad *) restarts
-the machine with the settings it is running. The NVRAM is not kept: at
-power-on and at each reset it gets a default image with the OSD's boot device.
+the machine with the settings it is running. Without a mounted NVRAM file,
+power-on and OSD resets rebuild the default NVRAM image from the OSD's
+Memory, Self test and Boot device.
+
+**Persistent NVRAM.** Mount a file in **Advanced > NVRAM** to keep the NVRAM
+across power cycles. Guest changes (ROM monitor `p`, volume, brightness, boot
+command) are saved to it about 1 second after each write.
+
+- **Which files.** Only `.nvr` or `.ram` files of 64 to 512 bytes are used. To
+  start one, make an empty 512-byte file (all zeros): it is filled with the
+  default image from the OSD settings on the first mount. A larger file, such
+  as a ROM or a disk image picked by mistake, is ignored: nothing is read from
+  it or written to it.
+- **Auto-save only writes a file the core recognises:** one that loaded as a
+  valid NeXT NVRAM image, or a blank one. A file that is not blank but has no
+  valid NVRAM image is never overwritten by auto-save; use **Save NVRAM** to
+  write the current image to it on purpose. **Load NVRAM** reads the file
+  again and resets the machine.
+- **OSD settings with a file mounted.** The file's settings are kept over a
+  reset, except for the OSD options you changed: changing **Memory**, **Self
+  test** or **Boot device** and pressing **Apply and reset** writes just that
+  setting into the NVRAM, and the file is saved. Options you did not touch do
+  not override what the guest set, such as a boot command typed at `NeXT>`.
 
 All disk slots, the CD-ROM and the floppy included, are remembered and
 mounted again when the core starts.
@@ -193,17 +227,20 @@ menu, and there is no composite or S-Video output (see Building).
 
 * **Hard disks**: SCSI targets 0 and 1. With **Boot device** "SCSI disk"
   (the default) the ROM boots NeXTSTEP from target 0 (the NVRAM boot command
-  is `sd`); at `NeXT>` type `bsd` (or `b sd`).
+  is `sd`); at `NeXT>` type `bsd` (or `b sd`). Both targets support low-level
+  formatting and initialization (`disk -F -i` and `BuildDisk.app`), including
+  fixed `.vhd` images.
 * **CD-ROM**: target 3. The drive is always on the SCSI bus, empty or not, so
   NeXTSTEP finds it at boot ("PreviousCD-ROM ... as sd1 at sc0 target 3") and
   a disc mounted in the OSD while NeXTSTEP runs appears in the Workspace
   (tested with NeXT software CDs; NeXT UFS discs mount as `/<volume name>`).
+  Audio tracks stream at 44.1 kHz stereo and mix with KMS sound output.
   The mount is remembered, like the disks'.
 * **Floppy**: the 82077 and a 2.88 MB drive (remembered too: a writable
-  image stays in the drive at the next start). NeXTSTEP attaches it as `fd0`;
-  the Workspace's Initialize formats an image at 2.88 MB, and files written
-  there land in the image on the SD card. NeXTSTEP 3.3 does not read a DOS
-  file system on a 2.88 MB disk (its sectors read correctly).
+  image stays in the drive at the next start). The ROM boots bootable floppies
+  via `bfd`, NeXTSTEP attaches the drive as `fd0`, and both `fdform` and the
+  Workspace's Initialize format 720 KB, 1.44 MB and 2.88 MB images. NeXTSTEP 3.3
+  does not read a DOS file system on a 2.88 MB disk (its sectors read correctly).
 * The target responses (INQUIRY, READ CAPACITY, ...) come from Main (see
   Installing).
 
@@ -288,16 +325,23 @@ be lost.
 
 * **Sound out** plays through the MiSTer's HDMI / analog audio (16-bit
   stereo, 44.1 kHz; 22.05 kHz sounds are doubled as on the real machine;
-  the keyboard's volume keys work). There is no sound input (no microphone
-  CODEC) and no DSP port (the DSP's serial ports have no connector here).
+  Redbook CD-ROM audio mixes in stereo; the keyboard's volume keys work).
+* **Sound in** (`rtl/next_audio_adc.sv`, `rtl/tc_kms.sv`, `rtl/tc_tdma.sv`)
+  records 8,012 Hz mono G.711 mu-law audio over TDMA channel 2 (for example
+  with `sndrecord`). **Input > Audio input** selects **Silence** (the default,
+  feeding mu-law silence `$FF` when no ADC board is attached) or **ADC**
+  (sampling channel 0 of the DE10-Nano's LTC2308 ADC through a 321-tap FIR
+  decimator); KMS `$C7` digital loopback is also supported. The DSP's own
+  serial ports (SSI) have no external connector here.
 * **The DSP56001 runs in the FPGA** (`rtl/tc_dsp56k.sv`, `rtl/dsp56k`): the
   Falcon_MiSTer DSP56001 core (apolkosnik/Falcon_MiSTer `rtl/falcon/dsp`,
   checked against Hatari instruction by instruction) with the NeXT's host
   port, DSP DMA (packed and unpacked), SCR2 reset / start mode / memory
   enable, IRQB at a DMA block end and the TXD interrupt.  It runs at the
   machine clock, one instruction cycle per two clocks: 13 MIPS at
-  26 MHz, a little above a real 25 MHz 56001's 12.5 MIPS.  External RAM: the standard 8K
-  words (24 KB); no 96 KB expansion.  On hardware (2026-10-23 to 10-25)
+  26 MHz, a little above a real 25 MHz 56001's 12.5 MIPS.  External RAM is
+  selectable in **Advanced > DSP memory** between the standard 8K words
+  (24 KB, default) and the 32K-word (96 KB) expansion.  On hardware
   NeXTSTEP boots it, sndplay plays mu-law and ATC-compressed sounds through
   it, and playscore plays Music Kit scores (CoventryCarol, FugueCMajor,
   WTC1, Pachelbel, Vivaldi).
@@ -346,12 +390,11 @@ and 31250 for MIDI).
 
 ## Known limitations
 
-* No sound input, no DSP serial port, no printer (its registers only), no
-  ADB devices, no second display. The NVRAM is not saved.
-* The FPGA is nearly full (98% of its logic: 41,321 of 41,910 ALMs in the
-  current build), so fitter results vary a
-  lot between builds: a build is released only when it meets timing, and a
-  build that misses timing is only tried with NeXTSTEP shut down.
+* No DSP serial port (SSI), no printer (its registers only), no ADB devices,
+  no second display.
+* The FPGA uses 96% of its logic (40,067 of 41,910 ALMs in the current build),
+  so fitter results can still vary between seeds: a build is released only when
+  it meets timing across every clock domain.
 
 ## Credits
 

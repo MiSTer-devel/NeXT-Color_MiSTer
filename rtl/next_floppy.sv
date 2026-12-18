@@ -111,7 +111,7 @@ reg        eis;              // implied seek enabled
 reg        int_pend;
 
 reg  [7:0] cyl_v [0:1];
-reg  [7:0] head_v [0:1];
+reg  [1:0] head_v;
 reg  [7:0] sector_v [0:1];
 reg  [2:0] blocksize_v [0:1]; // 0x80 << blocksize
 reg        io_ds;             // command-selected drive during a transfer
@@ -127,19 +127,12 @@ reg  [1:0] present_v = 2'b00; // an image is mounted
 reg  [1:0] connected_v = 2'b01;
 reg  [1:0] readonly_v = 2'b00;
 reg  [1:0] spinning_v = 2'b00;
-reg [31:0] img_bytes_v [0:1];
 reg  [7:0] spt_v [0:1];      // sectors per track, from the image size
 
 wire        ds        = dor[0];          // DOR drive select
-wire  [7:0] pcn       = pcn_v[ds];
 wire  [7:0] cyl       = cyl_v[ds];
-wire  [7:0] head      = head_v[ds];
-wire  [7:0] sector    = sector_v[ds];
-wire  [2:0] blocksize = blocksize_v[ds];
 wire        present   = present_v[ds];
 wire        readonly  = readonly_v[ds];
-wire [31:0] img_bytes = img_bytes_v[ds];
-wire  [7:0] spt       = spt_v[ds];
 assign      sd_unit   = io_ds;
 
 assign int_floppy = int_pend;
@@ -203,7 +196,6 @@ reg        cmd_phase;
 
 reg  [7:0] res [0:6];
 reg  [3:0] res_size;
-reg  [3:0] res_pos;
 
 // parameter counts, cmd_data_size[] in floppy.c
 function automatic [3:0] cmd_bytes;
@@ -269,6 +261,14 @@ reg  [7:0] sbuf [0:1023];
 reg  [7:0] sbuf_q;
 reg        sd_rd_act;
 
+localparam E_SEEKINT = 4'd11;   // a seek in progress, drive busy
+localparam E_IDLE  = 4'd0,  E_EXEC   = 4'd1,  E_RESULT = 4'd2,
+           E_RD_GO = 4'd3,  E_RD_ACK = 4'd4,  E_XFER   = 4'd5,
+           E_WR_GO = 4'd6,  E_WR_ACK = 4'd7,  E_NEXT   = 4'd8,
+           E_INT   = 4'd9,  E_SEEKDLY= 4'd10,
+           E_FMT_ZERO = 4'd12, E_RESETPOLL = 4'd13;
+(* syn_encoding = "user" *) reg [3:0] est;
+
 // hps_io's block-write strobe is pipelined and can remain asserted for the
 // final byte after sd_ack falls.  sd_rd_act is ownership latched from this
 // drive's ack, so it admits that tail without accepting another slot's data.
@@ -290,7 +290,7 @@ localparam CYLS = 8'd80, HEADS = 8'd2;
 
 wire [10:0] sec_size = 11'd128 << blocksize_v[io_ds];
 wire [31:0] lba = (({24'd0, cyl_v[io_ds]} * HEADS) +
-                   {24'd0, head_v[io_ds]}) * {24'd0, spt_v[io_ds]}
+                   {31'd0, head_v[io_ds]}) * {24'd0, spt_v[io_ds]}
                   + {24'd0, sector_v[io_ds]} - 32'd1;
 
 assign sd_lba  = lba;
@@ -299,19 +299,11 @@ assign sd_lba  = lba;
 // execution engine
 //----------------------------------------------------------------------------
 
-localparam E_SEEKINT = 4'd11;   // a seek in progress, drive busy
-localparam E_IDLE  = 4'd0,  E_EXEC   = 4'd1,  E_RESULT = 4'd2,
-           E_RD_GO = 4'd3,  E_RD_ACK = 4'd4,  E_XFER   = 4'd5,
-           E_WR_GO = 4'd6,  E_WR_ACK = 4'd7,  E_NEXT   = 4'd8,
-           E_INT   = 4'd9,  E_SEEKDLY= 4'd10,
-           E_FMT_ZERO = 4'd12, E_RESETPOLL = 4'd13;
-reg  [3:0] est;
-
 reg  [7:0] sec_left;         // sectors still to transfer
 reg        is_write;
 reg        format_mode;
 reg  [9:0] zero_pos;
-reg [24:0] dly;
+reg [19:0] dly;
 
 // sbuf has one procedural writer.  FORMAT's zero fill is selected ahead of
 // the otherwise shared SD/DMA write port while the engine owns the buffer.
@@ -346,8 +338,8 @@ assign dma_wr  = dma_wr_r;
 assign buf_len = (format_mode && (est == E_XFER)) ? 11'd4 : sec_size;
 
 localparam TICK = CLK_HZ / 1000000;
-localparam DMA_TIMEOUT_US = 25'd100000;
-localparam RESET_POLL_US = 25'd1000000;
+localparam [19:0] DMA_TIMEOUT_US = 20'd100000;
+localparam [19:0] RESET_POLL_US  = 20'd1000000;
 localparam TICK_W = (TICK <= 1) ? 1 : $clog2(TICK);
 reg [TICK_W-1:0] tickcnt;
 wire tick = (tickcnt == TICK-1);
@@ -372,7 +364,7 @@ task automatic controller_reset;
 		eis <= 0;
 		int_pend <= 0;
 		cmd_want <= 0; cmd_got <= 0; cmd_phase <= 0;
-		res_size <= 0; res_pos <= 0;
+		res_size <= 0;
 		est <= E_IDLE;
 		sd_rd <= 0; sd_wr <= 0; sd_rd_act <= 0;
 		dma_req_r <= 0; dma_wr_r <= 0;
@@ -381,34 +373,33 @@ task automatic controller_reset;
 	end
 endtask
 
-// The C model has one EVENT_FLOPPY_IO slot.  A command which completes with
-// its own interrupt replaces a pending reset poll.  Those commands complete
-// immediately here, so explicitly retire the engine's reset-poll state.
-task automatic cancel_reset_poll;
-	begin
-		if (est == E_RESETPOLL) begin
-			dly <= 0;
-			est <= E_IDLE;
-		end
-	end
-endtask
+wire       img_is_720  = (img_size == 64'd737280);
+wire       img_is_1440 = (img_size == 64'd1474560);
+wire       img_is_2880 = (img_size == 64'd2949120);
+wire       img_valid   = img_is_720 || img_is_1440 || img_is_2880;
+wire [1:0] img_media   = img_is_720 ? MEDIA_720 : img_is_2880 ? MEDIA_2880 :
+                         img_is_1440 ? MEDIA_1440 : MEDIA_NONE;
+wire [7:0] img_spt     = img_is_720 ? 8'd9 : img_is_1440 ? 8'd18 :
+                         img_is_2880 ? 8'd36 : 8'd0;
 
-// the seven byte result of a read or write
-task automatic rw_result;
-	begin
-		res[0] <= st0 | {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-		res[1] <= st1;
-		res[2] <= st2;
-		res[3] <= cyl_v[io_ds];
-		res[4] <= head_v[io_ds];
-		res[5] <= sector_v[io_ds];
-		res[6] <= {5'd0, blocksize_v[io_ds]};
-		res_size <= 4'd7;
-		res_pos <= 0;
-	end
-endtask
+// Single-call-site fire flags (dly_load, do_ctrl_rst, do_io_res, etc.) funnel
+// delay loads, controller resets, and 7-byte transfer result-FIFO writes into
+// one shared hardware block at the tail of main_seq, avoiding duplicated mux
+// trees across every 82077AA command branch.
+always @(posedge clk) begin : main_seq
+	reg        dly_load, do_ctrl_rst, do_poll_arm, do_cancel_poll, do_io_res;
+	reg [19:0] dly_val;
+	reg  [7:0] io_res_st0, io_res_st1;
 
-always @(posedge clk) begin
+	dly_load       = 1'b0;
+	dly_val        = 20'd0;
+	do_ctrl_rst    = 1'b0;
+	do_poll_arm    = 1'b0;
+	do_cancel_poll = 1'b0;
+	do_io_res      = 1'b0;
+	io_res_st0     = IC_ABNORMAL;
+	io_res_st1     = st1;
+
 	if (reset) begin
 		dor <= 8'h00;
 		spinning_v <= 2'b00;
@@ -416,26 +407,19 @@ always @(posedge clk) begin
 		dsr <= 8'h00;
 		ccr <= 8'h00;
 		sel_82077 <= 1'b0;
-		// flp.ctrl is not touched by a controller reset in the
-		// reference, and the 68040's RESET instruction reaches every
-		// device here - clearing it there loses the medium every time
-		// the ROM resets the machine.  It powers up at zero: drive
-		// connected, nothing in it.
 		st0 <= 0; st1 <= 0; st2 <= 0;
 		pcn_v[0] <= 0;
 		pcn_v[1] <= 0;
 		eis <= 0;
 		int_pend <= 0;
 		cyl_v[0] <= 0; cyl_v[1] <= 0;
-		head_v[0] <= 0; head_v[1] <= 0;
+		head_v <= 2'b00;
 		sector_v[0] <= 1; sector_v[1] <= 1;
-		// Controller reset does not change an inserted medium.  Empty or
-		// ejected drives retain N=0, as Floppy_Eject() leaves them.
 		blocksize_v[0] <= present_v[0] ? blocksize_v[0] : 3'd0;
 		blocksize_v[1] <= present_v[1] ? blocksize_v[1] : 3'd0;
 		io_ds <= 0;
 		cmd <= 0; cmd_want <= 0; cmd_got <= 0; cmd_phase <= 0;
-		res_size <= 0; res_pos <= 0;
+		res_size <= 0;
 		est <= E_IDLE;
 		sd_rd <= 0; sd_wr <= 0; sd_rd_act <= 0;
 		sec_left <= 0; is_write <= 0;
@@ -450,72 +434,23 @@ always @(posedge clk) begin
 		//------------------------------------------------------------
 		// medium
 		//------------------------------------------------------------
-		if (img_mounted[0]) begin
-			// Only the three formats the drive takes are a medium at
-			// all; anything else has no geometry to report, and the
-			// reference calls that an empty drive rather than guessing
-			// at 1.44 MB.
-			// A disk put in while the machine is running has to show
-			// up in the status register: the ROM may look before it
-			// next writes the DOR, and would be told the drive is
-			// empty.  This is the drive noticing the medium.
-			if (ds == 1'b0) begin
-				ctrl_st[2]   <= 1'b0;
-				ctrl_st[1:0] <= (img_size == 32'd737280)  ? MEDIA_720  :
-				                (img_size == 32'd2949120) ? MEDIA_2880 :
-				                (img_size == 32'd1474560) ? MEDIA_1440 :
-				                                            MEDIA_NONE;
-			end
-			present_v[0] <= (img_size == 32'd737280) ||
-			                (img_size == 32'd1474560) ||
-			                (img_size == 32'd2949120);
-			readonly_v[0] <= ((img_size == 32'd737280) ||
-			                  (img_size == 32'd1474560) ||
-			                  (img_size == 32'd2949120)) && img_readonly;
-			img_bytes_v[0] <= ((img_size == 32'd737280) ||
-			                   (img_size == 32'd1474560) ||
-			                   (img_size == 32'd2949120)) ? img_size[31:0] : 0;
-			spt_v[0] <= (img_size == 32'd737280)  ? 8'd9  :
-			            (img_size == 32'd1474560) ? 8'd18 :
-			            (img_size == 32'd2949120) ? 8'd36 : 8'd0;
-			blocksize_v[0] <= ((img_size == 32'd737280) ||
-			                   (img_size == 32'd1474560) ||
-			                   (img_size == 32'd2949120)) ? 3'd2 : 3'd0;
-			if ((img_size == 32'd737280) || (img_size == 32'd1474560) ||
-			    (img_size == 32'd2949120)) begin
-				connected_v[0] <= 1'b1;
-				spinning_v[0] <= 1'b0;
-				cyl_v[0] <= 0; head_v[0] <= 0; sector_v[0] <= 0;
-			end
-		end
-		if (img_mounted[1]) begin
-			if (ds == 1'b1) begin
-				ctrl_st[2]   <= 1'b0;
-				ctrl_st[1:0] <= (img_size == 32'd737280)  ? MEDIA_720  :
-				                (img_size == 32'd2949120) ? MEDIA_2880 :
-				                (img_size == 32'd1474560) ? MEDIA_1440 :
-				                                            MEDIA_NONE;
-			end
-			present_v[1] <= (img_size == 32'd737280) ||
-			                (img_size == 32'd1474560) ||
-			                (img_size == 32'd2949120);
-			readonly_v[1] <= ((img_size == 32'd737280) ||
-			                  (img_size == 32'd1474560) ||
-			                  (img_size == 32'd2949120)) && img_readonly;
-			img_bytes_v[1] <= ((img_size == 32'd737280) ||
-			                   (img_size == 32'd1474560) ||
-			                   (img_size == 32'd2949120)) ? img_size[31:0] : 0;
-			spt_v[1] <= (img_size == 32'd737280)  ? 8'd9  :
-			            (img_size == 32'd1474560) ? 8'd18 :
-			            (img_size == 32'd2949120) ? 8'd36 : 8'd0;
-			blocksize_v[1] <= ((img_size == 32'd737280) ||
-			                   (img_size == 32'd1474560) ||
-			                   (img_size == 32'd2949120)) ? 3'd2 : 3'd0;
-			if ((img_size == 32'd737280) || (img_size == 32'd1474560) ||
-			    (img_size == 32'd2949120)) begin
-				connected_v[1] <= 1'b1;
-				spinning_v[1] <= 1'b0;
-				cyl_v[1] <= 0; head_v[1] <= 0; sector_v[1] <= 0;
+		for (i = 0; i < 2; i = i + 1) begin
+			if (img_mounted[i]) begin
+				if (ds == i[0]) begin
+					ctrl_st[2]   <= 1'b0;
+					ctrl_st[1:0] <= img_media;
+				end
+				present_v[i]   <= img_valid;
+				readonly_v[i]  <= img_valid && img_readonly;
+				spt_v[i]       <= img_spt;
+				blocksize_v[i] <= img_valid ? 3'd2 : 3'd0;
+				if (img_valid) begin
+					connected_v[i] <= 1'b1;
+					spinning_v[i]  <= 1'b0;
+					cyl_v[i]       <= 0;
+					head_v[i]      <= 1'b0;
+					sector_v[i]    <= 0;
+				end
 			end
 		end
 
@@ -527,81 +462,32 @@ always @(posedge clk) begin
 
 		E_SEEKDLY: begin
 			if (dly == 0) est <= E_EXEC;
-			else if (tick) dly <= dly - 1'd1;
 		end
 
 		// start the transfer of one sector
 		E_EXEC: begin
 			if (sec_left == 0) begin
-				// "Strange behavior of NeXT hardware": a completed read
-				// reports abnormal termination with end of cylinder.
-				// The result bytes carry the new status, not the value
-				// these registers held on the way in.
-				// FORMAT keeps the status produced while validating its
-				// descriptor/sector.  A normal format arrives here with clear
-				// status; a boundary failure arrives with IC_ABNORMAL/ST1_EN.
-				if (!format_mode) begin
-					st0 <= IC_ABNORMAL;
-					st1 <= st1 | ST1_EN;
-				end
-				res[0] <= (format_mode ? st0 : IC_ABNORMAL) |
-				          {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-				res[1] <= format_mode ? st1 : (st1 | ST1_EN);
-				res[2] <= st2;
-				res[3] <= cyl_v[io_ds];
-				res[4] <= head_v[io_ds];
-				res[5] <= sector_v[io_ds];
-				res[6] <= {5'd0, blocksize_v[io_ds]};
-				res_size <= 4'd7;
-				res_pos <= 0;
-				format_mode <= 0;
-				est <= E_INT;
+				do_io_res  = 1'b1;
+				io_res_st0 = format_mode ? st0 : IC_ABNORMAL;
+				io_res_st1 = format_mode ? st1 : (st1 | ST1_EN);
 			end
 			else if (!present_v[io_ds]) begin
-				st0 <= IC_ABNORMAL;
-				st1 <= st1 | ST1_ND;
-				res[0] <= IC_ABNORMAL | {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-				res[1] <= st1 | ST1_ND;
-				res[2] <= st2;
-				res[3] <= cyl_v[io_ds]; res[4] <= head_v[io_ds];
-				res[5] <= sector_v[io_ds]; res[6] <= {5'd0, blocksize_v[io_ds]};
-				res_size <= 4'd7; res_pos <= 0;
-				format_mode <= 0;
-				est <= E_INT;
+				do_io_res  = 1'b1;
+				io_res_st1 = st1 | ST1_ND;
 			end
 			else if (is_write && readonly_v[io_ds]) begin
-				st0 <= IC_ABNORMAL;
-				st1 <= st1 | ST1_NW;
-				res[0] <= IC_ABNORMAL | {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-				res[1] <= st1 | ST1_NW;
-				res[2] <= st2;
-				res[3] <= cyl_v[io_ds]; res[4] <= head_v[io_ds];
-				res[5] <= sector_v[io_ds]; res[6] <= {5'd0, blocksize_v[io_ds]};
-				res_size <= 4'd7; res_pos <= 0;
-				format_mode <= 0;
-				est <= E_INT;
+				do_io_res  = 1'b1;
+				io_res_st1 = st1 | ST1_NW;
 			end
-			// READ/WRITE call get_logical_sec() before every sector in the
-			// C model.  Recheck after E_NEXT increments R so an overlong EOT
-			// cannot spill into the next head or beyond the mounted image.
 			else if (!format_mode && (sector_v[io_ds] > spt_v[io_ds])) begin
-				st0 <= IC_ABNORMAL;
-				st1 <= st1 | ST1_EN;
-				res[0] <= IC_ABNORMAL |
-				          {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-				res[1] <= st1 | ST1_EN;
-				res[2] <= st2;
-				res[3] <= cyl_v[io_ds]; res[4] <= head_v[io_ds];
-				res[5] <= sector_v[io_ds]; res[6] <= {5'd0, blocksize_v[io_ds]};
-				res_size <= 4'd7; res_pos <= 0;
-				format_mode <= 0;
-				est <= E_INT;
+				do_io_res  = 1'b1;
+				io_res_st1 = st1 | ST1_EN;
 			end
 			else if (is_write) begin
-				// the channel fills the buffer first, then it is written
 				dma_req_r <= 1;
 				dma_wr_r  <= 0;
-				dly <= DMA_TIMEOUT_US;
+				dly_load  = 1'b1;
+				dly_val   = DMA_TIMEOUT_US;
 				est <= E_XFER;
 			end
 			else begin
@@ -620,7 +506,8 @@ always @(posedge clk) begin
 			sd_rd_act <= 0;
 			dma_req_r <= 1;
 			dma_wr_r  <= 1;
-			dly <= DMA_TIMEOUT_US;
+			dly_load  = 1'b1;
+			dly_val   = DMA_TIMEOUT_US;
 			est <= E_XFER;
 		end
 
@@ -630,18 +517,13 @@ always @(posedge clk) begin
 				dma_req_r <= 0;
 				if (format_mode) begin
 					if ((fmt_chrn[31:24] != cyl_v[io_ds]) ||
-					    (fmt_chrn[23:16] != head_v[io_ds]) ||
+					    (fmt_chrn[23:16] != {7'd0, head_v[io_ds]}) ||
 					    (fmt_chrn[15:8]  != sector_v[io_ds]) ||
 					    (fmt_chrn[7:0]   != {5'd0, blocksize_v[io_ds]})) begin
-						// floppy_format_sector() stops on a malformed
-						// descriptor without adding a controller status error.
 						sec_left <= 0;
 						est <= E_EXEC;
 					end
 					else if (sector_v[io_ds] > spt_v[io_ds]) begin
-						// FORMAT consumes the descriptor first, then calls
-						// get_logical_sec() and rejects the out-of-track sector
-						// before zeroing or writing it.
 						st0 <= IC_ABNORMAL;
 						st1 <= st1 | ST1_EN;
 						sec_left <= 0;
@@ -655,18 +537,10 @@ always @(posedge clk) begin
 				else est <= is_write ? E_WR_GO : E_NEXT;
 			end
 			else if (dly == 0) begin
-				dma_req_r <= 0;
-				st0 <= IC_ABNORMAL; st1 <= st1 | ST1_OR;
-				res[0] <= IC_ABNORMAL |
-				          {5'd0, head_v[io_ds][0], 1'b0, io_ds};
-				res[1] <= st1 | ST1_OR; res[2] <= st2;
-				res[3] <= cyl_v[io_ds]; res[4] <= head_v[io_ds];
-				res[5] <= sector_v[io_ds]; res[6] <= {5'd0, blocksize_v[io_ds]};
-				res_size <= 7; res_pos <= 0;
-				format_mode <= 0;
-				est <= E_INT;
+				dma_req_r  <= 0;
+				do_io_res  = 1'b1;
+				io_res_st1 = st1 | ST1_OR;
 			end
-			else if (tick) dly <= dly - 1'd1;
 		end
 
 		E_FMT_ZERO: begin
@@ -675,9 +549,6 @@ always @(posedge clk) begin
 		end
 
 		E_WR_GO: begin
-			// The C image write becomes a harmless failed File_Write if the
-			// medium was ejected after DMA filled the buffer.  Do not send an
-			// SD write to a slot which no longer owns writable media.
 			if (!present_v[io_ds] || readonly_v[io_ds]) begin
 				sd_wr <= 0;
 				est <= E_NEXT;
@@ -703,45 +574,48 @@ always @(posedge clk) begin
 			finish_int;
 		end
 
-		// A seek holds the drive busy in the main status register while
-		// it runs and finishes through the interrupt, which clears the
-		// busy bits again.  Reporting the seek complete the instant the
-		// command was written never showed a driver the drive working.
 		E_SEEKINT: begin
 			if (dly == 0) begin
-				msr <= STAT_RQM;          // busy bits cleared
+				msr <= STAT_RQM;
 				int_pend <= 1;
 				est <= E_IDLE;
 			end
-			else if (tick) dly <= dly - 1'd1;
 		end
 
-		// floppy_start(): one poll interrupt exactly one second after an
-		// 82077 reset is released, unless CONFIGURE disables it first.
-		E_RESETPOLL: if (tick) begin
-			if (dly <= 1) begin
-				dly <= 0;
-				int_pend <= 1;
-				msr <= STAT_RQM;
-				est <= E_IDLE;
-			end
-			else dly <= dly - 1'd1;
+		E_RESETPOLL: if (tick && dly <= 20'd1) begin
+			int_pend <= 1;
+			msr <= STAT_RQM;
+			est <= E_IDLE;
 		end
 
 		default: est <= E_IDLE;
 		endcase
 
+		if (do_io_res) begin
+			st0         <= io_res_st0;
+			st1         <= io_res_st1;
+			res[0]      <= io_res_st0 | {5'd0, head_v[io_ds], 1'b0, io_ds};
+			res[1]      <= io_res_st1;
+			res[2]      <= st2;
+			res[3]      <= cyl_v[io_ds];
+			res[4]      <= {7'd0, head_v[io_ds]};
+			res[5]      <= sector_v[io_ds];
+			res[6]      <= {5'd0, blocksize_v[io_ds]};
+			res_size    <= 4'd7;
+			format_mode <= 0;
+			est         <= E_INT;
+		end
+
 		//------------------------------------------------------------
-		// register access
+		// register access (single byte lane per clock; tc_machine serializes)
 		//------------------------------------------------------------
-		if (sel && we) begin : wr
+		if (sel && we && (be != 2'b00)) begin : wr
 			reg [3:0] a;
 			reg [7:0] v;
-			integer k;
-			for (k = 0; k < 2; k = k + 1) begin
-				if (k == 0 ? be[1] : be[0]) begin
-					a = {addr[3:1], k[0]};
-					v = k[0] ? wdata[7:0] : wdata[15:8];
+			begin
+				begin
+					a = {addr[3:1], !be[1]};
+					v = be[1] ? wdata[15:8] : wdata[7:0];
 					case (a)
 					4'h2: begin
 						dor <= v;
@@ -749,18 +623,9 @@ always @(posedge clk) begin
 						    drv_connected[v[0]])
 							spinning_v[v[0]] <= v[v[0] ? 5 : 4];
 						if (v[2] != dor[2]) begin
-							controller_reset;
-							if (v[2]) begin
-								dly <= RESET_POLL_US;
-								tickcnt <= 0;
-								est <= E_RESETPOLL;
-							end
+							do_ctrl_rst = 1'b1;
+							do_poll_arm = v[2];
 						end
-						// floppy_dor_write(): the status published is
-						// that of the drive this write selects - taken
-						// from the value being written, not the one it
-						// replaces - and the medium appears only while
-						// that drive's motor is running (0x10 << sel).
 						if (!v[1] && drv_connected[v[0]]) begin
 							ctrl_st[2]   <= 1'b0;
 							ctrl_st[1:0] <= (v[0] ? v[5] : v[4])
@@ -774,22 +639,17 @@ always @(posedge clk) begin
 					4'h4: begin               // data rate select
 						dsr <= v & 8'h7F;
 						if (v[7]) begin
-							controller_reset;
-							dly <= RESET_POLL_US;
-							tickcnt <= 0;
-							est <= E_RESETPOLL;
+							do_ctrl_rst = 1'b1;
+							do_poll_arm = 1'b1;
 						end
 					end
 					4'h7: ccr <= v;          // configuration control
 					4'h8: begin : ctrl_wr
 						reg eject_d;
-						// a command, not a stored value
 						eject_d = v[5] ? 1'b0 : ds;
 						sel_82077 <= v[6];
 						if (v[5]) begin
-							controller_reset;
-							// floppy_reset() clears DOR/drive select before a
-							// simultaneous CTRL_EJECT chooses its target.
+							do_ctrl_rst = 1'b1;
 							dor <= 0;
 							spinning_v <= 2'b00;
 							io_ds <= 0;
@@ -797,7 +657,6 @@ always @(posedge clk) begin
 						if (v[7]) begin
 							present_v[eject_d] <= 0;
 							readonly_v[eject_d] <= 0;
-							img_bytes_v[eject_d] <= 0;
 							spt_v[eject_d] <= 0;
 							blocksize_v[eject_d] <= 0;
 							spinning_v[eject_d] <= 1'b0;
@@ -812,30 +671,26 @@ always @(posedge clk) begin
 							cmd_phase <= (cmd_bytes(v[4:0]) != 0);
 							msr <= STAT_RQM | STAT_CMDBSY;
 							if (cmd_bytes(v[4:0]) == 0) begin
-								// commands that take no parameters
 								case (v[4:0])
 								5'h08: begin      // sense interrupt status
 									int_pend <= 0;
 									res[0] <= st0;
 									res[1] <= pcn_v[io_ds];
 									res_size <= 4'd2;
-									res_pos <= 0;
 									msr <= STAT_RQM | STAT_DIO;
 								end
 								5'h10: begin      // version
 									res[0] <= 8'h90;
 									res_size <= 4'd1;
-									res_pos <= 0;
 									msr <= STAT_RQM | STAT_DIO;
 								end
 								default: begin    // invalid
 									st0 <= IC_INV_CMD;
 									res[0] <= IC_INV_CMD;
 									res_size <= 4'd1;
-									res_pos <= 0;
 									int_pend <= 1;
 									msr <= STAT_RQM | STAT_DIO;
-									cancel_reset_poll;
+									do_cancel_poll = 1'b1;
 								end
 								endcase
 							end
@@ -845,15 +700,11 @@ always @(posedge clk) begin
 							cmd_got <= cmd_got + 1'd1;
 							if (cmd_got + 1'd1 == cmd_want) begin
 								cmd_phase <= 0;
-								// execute: the parameter just latched is
-								// not yet in cmd_data, so use it directly
 								case (cmd[4:0])
-								5'h03: begin      // specify
-									msr <= STAT_RQM;
-								end
-								5'h13: begin      // configure
+								5'h03: msr <= STAT_RQM; // specify
+								5'h13: begin            // configure
 									eis <= cmd_data[1][6];
-									if (cmd_data[1][4]) cancel_reset_poll;
+									if (cmd_data[1][4]) do_cancel_poll = 1'b1;
 									msr <= STAT_RQM;
 								end
 								5'h12, 5'h14: msr <= STAT_RQM;   // perpendicular, lock
@@ -864,10 +715,9 @@ always @(posedge clk) begin
 										pcn_v[v[0]] <= 0;
 										st0 <= IC_NORMAL | ST0_SE;
 										st1 <= 0; st2 <= 0;
-										// the drive is busy seeking; the
-										// controller still takes commands
 										msr <= STAT_RQM | (8'h01 << v[0]);
-										dly <= 25'd200;
+										dly_load = 1'b1;
+										dly_val  = 20'd200;
 										est <= E_SEEKINT;
 									end
 									else msr <= STAT_RQM;
@@ -876,10 +726,11 @@ always @(posedge clk) begin
 									io_ds <= cmd_data[0][0];
 									cyl_v[cmd_data[0][0]] <= v;
 									pcn_v[cmd_data[0][0]] <= v;
-									head_v[cmd_data[0][0]] <= {7'd0, cmd_data[0][2]};
+									head_v[cmd_data[0][0]] <= cmd_data[0][2];
 									st0 <= IC_NORMAL | ST0_SE;
 									msr <= STAT_RQM | (8'h01 << cmd_data[0][0]);
-									dly <= 25'd200;
+									dly_load = 1'b1;
+									dly_val  = 20'd200;
 									est <= E_SEEKINT;
 								end
 								5'h04: begin      // drive status
@@ -888,7 +739,6 @@ always @(posedge clk) begin
 									          (v[2] ? ST3_HD : 8'h00) |
 									          {6'd0, v[1:0]};
 									res_size <= 4'd1;
-									res_pos <= 0;
 									msr <= STAT_RQM | STAT_DIO;
 								end
 								5'h0A: begin : read_id
@@ -900,7 +750,7 @@ always @(posedge clk) begin
 										id_st1 = ST1_ND;
 									end
 									io_ds <= v[0];
-									head_v[v[0]] <= {7'd0, v[2]};
+									head_v[v[0]] <= v[2];
 									st0 <= id_st0;
 									st1 <= id_st1;
 									st2 <= 0;
@@ -912,20 +762,17 @@ always @(posedge clk) begin
 									res[5] <= sector_v[v[0]];
 									res[6] <= {5'd0, blocksize_v[v[0]]};
 									res_size <= 4'd7;
-									res_pos <= 0;
 									int_pend <= 1;
 									msr <= STAT_RQM | STAT_DIO;
-									cancel_reset_poll;
+									do_cancel_poll = 1'b1;
 								end
 								5'h06, 5'h05: begin : rw_cmd // read, write
 									reg d;
 									reg [7:0] e1, e2;
-									// cmd_data[0]=drive/head, [1]=C,
-									// [2]=H, [3]=R, [4]=N, [5]=EOT
 									d = cmd_data[0][0];
 									e1 = 0; e2 = 0;
 									io_ds <= d;
-									head_v[d] <= {7'd0, cmd_data[0][2]};
+									head_v[d] <= cmd_data[0][2];
 									sector_v[d] <= cmd_data[3];
 									if (eis) begin
 										cyl_v[d] <= cmd_data[1];
@@ -938,14 +785,12 @@ always @(posedge clk) begin
 									if (cmd_data[1] >= CYLS) e1 = e1 | ST1_ND;
 									if ((cmd_data[3] == 0) || (cmd_data[3] > spt_v[d])) e1 = e1 | ST1_EN;
 									if ((cmd[4:0] == 5'h05) && readonly_v[d]) e1 = e1 | ST1_NW;
-								// EOT is parameter 5; the byte just
-								// latched is DTL, the last of eight
-								sec_left  <= (cmd_data[5] >= cmd_data[3])
-								             ? (cmd_data[5] - cmd_data[3] + 8'd1)
-								             : 8'd1;
-								is_write  <= (cmd[4:0] == 5'h05);
-								format_mode <= 0;
-								st0 <= ((e1 != 0) || (e2 != 0)) ? IC_ABNORMAL : 0;
+									sec_left  <= (cmd_data[5] >= cmd_data[3])
+									             ? (cmd_data[5] - cmd_data[3] + 8'd1)
+									             : 8'd1;
+									is_write  <= (cmd[4:0] == 5'h05);
+									format_mode <= 0;
+									st0 <= ((e1 != 0) || (e2 != 0)) ? IC_ABNORMAL : 0;
 									st1 <= e1; st2 <= e2;
 									if ((e1 != 0) || (e2 != 0)) begin
 										res[0] <= IC_ABNORMAL |
@@ -955,28 +800,29 @@ always @(posedge clk) begin
 										res[4] <= {7'd0, cmd_data[0][2]};
 										res[5] <= cmd_data[3];
 										res[6] <= {5'd0, blocksize_v[d]};
-										res_size <= 4'd7; res_pos <= 0;
+										res_size <= 4'd7;
 										msr <= STAT_RQM | STAT_DIO;
 										int_pend <= 1;
-										cancel_reset_poll;
+										do_cancel_poll = 1'b1;
 									end
 									else begin
 										msr <= STAT_CMDBSY;
-										dly <= 25'd2000;
+										dly_load = 1'b1;
+										dly_val  = 20'd2000;
 										est <= E_SEEKDLY;
 									end
 								end
 								5'h0D: begin : fmt_cmd // format track
 									reg d;
 									reg [7:0] e1;
-								d = cmd_data[0][0];
-								e1 = 0;
-								if (cmd_data[1] != {5'd0, blocksize_v[d]}) e1 = e1 | ST1_ND;
-								if (!rate_ok(d) || !present_v[d]) e1 = e1 | ST1_ND;
-								if (cyl_v[d] >= CYLS) e1 = e1 | ST1_ND;
-								if (readonly_v[d]) e1 = e1 | ST1_NW;
+									d = cmd_data[0][0];
+									e1 = 0;
+									if (cmd_data[1] != {5'd0, blocksize_v[d]}) e1 = e1 | ST1_ND;
+									if (!rate_ok(d) || !present_v[d]) e1 = e1 | ST1_ND;
+									if (cyl_v[d] >= CYLS) e1 = e1 | ST1_ND;
+									if (readonly_v[d]) e1 = e1 | ST1_NW;
 									io_ds <= d;
-									head_v[d] <= {7'd0, cmd_data[0][2]};
+									head_v[d] <= cmd_data[0][2];
 									sector_v[d] <= 1;
 									st0 <= (e1 != 0) ? IC_ABNORMAL : 0;
 									st1 <= e1; st2 <= 0;
@@ -984,12 +830,12 @@ always @(posedge clk) begin
 										res[0] <= IC_ABNORMAL |
 										          {5'd0, cmd_data[0][2], 1'b0, d};
 										res[1] <= e1; res[2] <= 0;
-									res[3] <= cyl_v[d]; res[4] <= {7'd0, cmd_data[0][2]};
-									res[5] <= 1; res[6] <= {5'd0, blocksize_v[d]};
-									res_size <= 7; res_pos <= 0;
-									msr <= STAT_RQM | STAT_DIO; int_pend <= 1;
-									format_mode <= 0;
-									cancel_reset_poll;
+										res[3] <= cyl_v[d]; res[4] <= {7'd0, cmd_data[0][2]};
+										res[5] <= 8'd1; res[6] <= {5'd0, blocksize_v[d]};
+										res_size <= 4'd7;
+										msr <= STAT_RQM | STAT_DIO; int_pend <= 1;
+										format_mode <= 0;
+										do_cancel_poll = 1'b1;
 									end
 									else begin
 										sec_left <= cmd_data[2];
@@ -1003,7 +849,6 @@ always @(posedge clk) begin
 									st0 <= IC_INV_CMD;
 									res[0] <= IC_INV_CMD;
 									res_size <= 4'd1;
-									res_pos <= 0;
 									msr <= STAT_RQM | STAT_DIO;
 								end
 								endcase
@@ -1015,6 +860,28 @@ always @(posedge clk) begin
 				end
 			end
 		end
+
+		if (do_ctrl_rst) begin
+			controller_reset;
+			if (do_poll_arm) begin
+				dly_load = 1'b1;
+				dly_val  = RESET_POLL_US;
+				tickcnt  <= 0;
+				est      <= E_RESETPOLL;
+			end
+		end
+
+		if (do_cancel_poll && ((est == E_RESETPOLL && !do_ctrl_rst) || (do_ctrl_rst && do_poll_arm))) begin
+			dly_load = 1'b1;
+			dly_val  = 20'd0;
+			est      <= E_IDLE;
+		end
+
+		if (dly_load)
+			dly <= dly_val;
+		else if (tick && dly != 20'd0 &&
+		         (est == E_SEEKDLY || est == E_XFER || est == E_SEEKINT || est == E_RESETPOLL))
+			dly <= dly - 20'd1;
 
 		// FIFO read: hand out the result bytes
 		if (sel && !we && ((be[1] && a_even == 4'h5) || (be[0] && a_odd == 4'h5))) begin

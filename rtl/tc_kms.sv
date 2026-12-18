@@ -161,6 +161,14 @@ module tc_kms #(
 	input             so_ack,       // pulse: so_rdata is the next frame
 	input      [31:0] so_rdata,     // {L[15:0], R[15:0]}
 	input             so_avail,     // the channel has data (ENABLE, Next < Limit)
+	// sound in: 8,012 Hz mono mu-law CODEC -> PC chip sound-in DMA (tc_tdma si_*)
+	input signed [15:0] audio_in,   // signed mono PCM from next_audio_adc (0 = silence -> $FF)
+	output reg        si_req,       // level: a packed 4-sample word is ready (held until si_ack)
+	output reg [31:0] si_wdata,     // four 8-bit mu-law samples, oldest in [31:24]
+	output reg        si_eval,      // pulse: sample arrived with !si_avail (dma_sndin_intr)
+	input             si_ack,       // pulse: written to memory
+	input             si_blkend,    // pulse: buffer ended without SUPDATE
+	input             si_avail,     // the channel has room (ENABLE, Next < Limit)
 	output            int_snd_ovrun,// -> interrupt status bit 8 (INT_SOUND_OVRUN)
 	output signed [15:0] audio_l,   // signed 16-bit, new value per 44.1 kHz tick
 	output signed [15:0] audio_r
@@ -362,6 +370,20 @@ reg        caps_down;    // ignore typematic repeats when toggling Caps Lock
 reg        key_tgl, mouse_tgl;
 reg        power_pulse, reset_pulse;
 
+// 16-entry keyboard event FIFO (HS 6, Previous kms.c): stores the variable
+// low 16 bits of each keyboard KM packet (upper 16 bits are always 16'h1000).
+// Buffers rapid PS/2 make/break events while KM_RECEIVED ($0200E000 bit 30) is
+// still held by an unread KM packet or KMREG reply instead of dropping keys or
+// raising KM_OVERRUN.  MLAB no_rw_check is silicon-safe because kf_push (only
+// on key_ev) and kf_pop/kf_head consumption (only on !key_ev) are mutually
+// exclusive.
+(* ramstyle = "MLAB, no_rw_check" *) reg [15:0] kfifo [0:15];
+reg  [3:0] kf_wr, kf_rd;
+reg  [4:0] kf_cnt;
+wire       kf_empty = (kf_cnt == 5'd0);
+wire       kf_full  = (kf_cnt == 5'd16);
+wire [15:0] kf_head = kfifo[kf_rd];
+
 assign int_keymouse = st_km[7];          // KM_INT (INT_KEYMOUSE)
 assign nmi          = st_km[4];          // NMI_RECEIVED (INT_NMI)
 assign power_key    = power_pulse;
@@ -389,8 +411,8 @@ wire [15:0] mouse16 = {mouse_field(mouse_dy), ~ps2_mouse[1],
 wire unused_mouse = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:2]};  // overflow, middle, bit 3
 /* verilator lint_on UNUSEDSIGNAL */
 
-// the unread KM message is a keyboard event: a mouse packet waits for it
-wire kbd_event_pending = st_km[6] && kmdata[31:24] == 8'h10;
+// the unread KM message is a keyboard event or polled queued keys wait: mouse waits
+wire kbd_event_pending = (st_km[6] && kmdata[31:24] == 8'h10) || (!kf_empty && kbd_polled);
 
 // $0200E004 as it reads after this write (byte-lane merge)
 wire [31:0] data_w = {be[3] ? wdata[31:24] : kms_data[31:24],
@@ -410,6 +432,7 @@ reg [31:0] kms_data_n, kmdata_n, km_mask_n, rdata_n;
 reg        snd_ctrl_we;   // $0200E000 byte 0 written (KMS_Ctrl_Snd_Write), value wdata[31:24]
 reg        snd_kreset;    // kms_reset(): snd_stop_output / snd_stop_input
 reg        snd_cmd;       // kms_command_in with cmd / data_w (the sound codes)
+reg        snd_loop_in;   // TX_LOOP $C7 CODEC_IN word push
 reg  [7:0] st_snd;        // $0200E000 byte 0 (the sound side's state)
 reg  [6:0] mods_n;
 reg  [1:0] ctrl_down_n;
@@ -417,6 +440,8 @@ reg        capslock_n, caps_down_n, key_tgl_n, mouse_tgl_n, power_n, reset_req_n
 // the KM message of this cycle (kms_command_out(KMSCMD_KM_RECV, ...))
 reg        post, post_ovr;
 reg [31:0] post_data;
+reg        kf_push, kf_pop, kf_flush;
+reg [15:0] kf_wdata;
 // keyboard event temporaries
 reg  [6:0] kb_mb, kb_mods, kb_kc;
 reg  [1:0] kb_ctrl;
@@ -430,7 +455,10 @@ always_comb begin
 	key_tgl_n   = key_tgl;   mouse_tgl_n = mouse_tgl;
 	power_n     = 1'b0;      reset_req_n = 1'b0;
 	post        = 1'b0;      post_ovr    = 1'b0;      post_data = 32'd0;
+	kf_push     = 1'b0;      kf_pop      = 1'b0;      kf_flush  = 1'b0;
+	kf_wdata    = 16'd0;
 	snd_ctrl_we = 1'b0;      snd_kreset  = 1'b0;      snd_cmd   = 1'b0;
+	snd_loop_in = 1'b0;
 	kb_mb = 7'd0; kb_mods = 7'd0; kb_kc = 7'd0; kb_ctrl = 2'd0;
 	kb_caps_ev = 1'b0; kb_caps = 1'b0;
 
@@ -457,6 +485,7 @@ always_comb begin
 						st_km_n = 8'd0; st_cmd_n = 8'd0; cmd_n = 8'd0;
 						kms_data_n = 32'd0; kmdata_n = 32'd0; km_mask_n = 32'd0;
 						snd_kreset = 1'b1;
+						kf_flush = 1'b1;
 					end
 					st_tx_n = wdata[9:8];
 				end
@@ -466,12 +495,14 @@ always_comb begin
 				kms_data_n = data_w;
 				if (be[0] && km_enable) begin
 					if (st_tx[0]) begin
-						// TX_LOOP: kms_command_out.  $07 SO_REQ, $0F SO_UNDR,
-						// $C7 CODEC_IN are sound box messages: not looped here.
+						// TX_LOOP: kms_command_out.  $C7 CODEC_IN pushes data_w
+						// into the sound-in DMA path (kms.c:254-258).
 						if (cmd == KMSCMD_KM_RECV) begin
 							post = 1'b1;
 							post_data = data_w;
 						end
+						else if (cmd == 8'hC7)
+							snd_loop_in = 1'b1;
 					end
 					else case (cmd)                    // kms_command_in
 					KMSCMD_RESET:
@@ -479,14 +510,17 @@ always_comb begin
 							st_km_n = 8'd0; st_tx_n = 2'd0; st_cmd_n = 8'd0; cmd_n = 8'd0;
 							kms_data_n = 32'd0; kmdata_n = 32'd0; km_mask_n = 32'd0;
 							snd_kreset = 1'b1;
+							kf_flush = 1'b1;
 						end
 					KMSCMD_KMPOLL:
 						km_mask_n = data_w;
 					KMSCMD_KMREG: begin                // km_access
 						post = 1'b1;
 						post_data = KM_NO_RESPONSE;
-						if (data_w[31:24] == 8'h0F)      // KM_CMD_RESET: km_reset
+						if (data_w[31:24] == 8'h0F) begin // KM_CMD_RESET: km_reset
 							km_mask_n = 32'd0;
+							kf_flush = 1'b1;
+						end
 						else if (data_w[31:24] != 8'hEF && data_w[28]) begin
 							if (data_w[31:29] == 3'd7)   // km_version (no no-response)
 								post_data = {8'h20, KMS_REV, 8'h01, data_w[24] ? 8'h02 : 8'h01};
@@ -538,10 +572,29 @@ always_comb begin
 			end
 		end
 		else if ((kb_kc != 0 || kb_mb != 0 || kb_caps_ev) && km_enable && kbd_polled) begin
-			post = 1'b1;
-			post_data = {8'h10, 8'h00, 1'b1, kb_mods | {5'd0, kb_caps, 1'b0},
-			             !ps2_make, kb_kc};
+			kf_wdata = {1'b1, kb_mods | {5'd0, kb_caps, 1'b0}, !ps2_make, kb_kc};
+			if ((({16'h1000, kf_wdata} & KMS_MAGIC_MASK) == KMS_MAGIC_RESET) ||
+			    nmi_magic({16'h1000, kf_wdata})) begin
+				// magic keys act immediately, bypassing the queue
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end else if (!st_km[6] && kf_empty) begin
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end else if (!kf_full) begin
+				kf_push = 1'b1;
+			end else begin
+				// 16-entry queue full: fall back to overrun report
+				post = 1'b1;
+				post_data = {16'h1000, kf_wdata};
+			end
 		end
+	end
+	else if (!st_km[6] && !kf_empty && km_enable && kbd_polled) begin
+		// drain next queued keyboard event as soon as kmdata is free
+		kf_pop = 1'b1;
+		post = 1'b1;
+		post_data = {16'h1000, kf_head};
 	end
 	else if (mouse_ev && !kbd_event_pending) begin
 		// mouse packet (kms_mouse_move / kms_mouse_button)
@@ -581,6 +634,7 @@ always_ff @(posedge clk) begin
 		key_tgl <= ps2_key[10];
 		mouse_tgl <= ps2_mouse[24];
 		power_pulse <= 1'b0; reset_pulse <= 1'b0;
+		kf_wr <= 4'd0; kf_rd <= 4'd0; kf_cnt <= 5'd0;
 		ack <= 1'b0; rdata <= 32'd0;
 	end
 	else begin
@@ -590,6 +644,20 @@ always_ff @(posedge clk) begin
 		capslock <= capslock_n; caps_down <= caps_down_n;
 		key_tgl <= key_tgl_n; mouse_tgl <= mouse_tgl_n;
 		power_pulse <= power_n; reset_pulse <= reset_req_n;
+		if (kf_flush) begin
+			kf_wr <= 4'd0; kf_rd <= 4'd0; kf_cnt <= 5'd0;
+		end else begin
+			if (kf_push) begin
+				kfifo[kf_wr] <= kf_wdata;
+				kf_wr <= kf_wr + 4'd1;
+			end
+			if (kf_pop) kf_rd <= kf_rd + 4'd1;
+			case ({kf_push, kf_pop})
+				2'b10:   kf_cnt <= kf_cnt + 5'd1;
+				2'b01:   kf_cnt <= kf_cnt - 5'd1;
+				default: ;
+			endcase
+		end
 		ack <= stb;
 		if (stb) rdata <= rdata_n;
 	end
@@ -601,10 +669,13 @@ end
 //----------------------------------------------------------------------------
 
 localparam [7:0] SNDOUT_DMA_ENABLE   = 8'h80, SNDOUT_DMA_REQUEST = 8'h40,
-                 SNDOUT_DMA_UNDERRUN = 8'h20, SNDIN_DMA_ENABLE   = 8'h08;   // kms.c:79-84
+                 SNDOUT_DMA_UNDERRUN = 8'h20, SNDIN_DMA_ENABLE   = 8'h08,
+                 SNDIN_DMA_REQUEST   = 8'h04, SNDIN_DMA_OVERRUN  = 8'h02;   // kms.c:79-85
 
 reg        sndout_active;     // snd_output_active()
-reg        snd_underrun;      // INT_SOUND_OVRUN
+reg        snd_underrun;      // sound out INT_SOUND_OVRUN
+reg        sndin_active;      // snd_input_active()
+reg        sndin_overrun;     // sound in INT_SOUND_OVRUN
 reg  [1:0] sndout_mode;       // command bits 5:4: [0] double sample, [1] by zero fill
 reg        repeat_phase;      // double sample: the second tick of a frame
 reg [31:0] repeat_frame;
@@ -617,7 +688,37 @@ reg [15:0] poll;              // us until the next underrun report
 wire unused_gpo = &{1'b0, gpo[7:5], gpo[1]};   // the data bit is sampled from the command
 /* verilator lint_on UNUSEDSIGNAL */
 
-assign int_snd_ovrun = snd_underrun;
+assign int_snd_ovrun = snd_underrun | sndin_overrun;
+
+// G.711 mu-law encoder matching Previous snd_make_ulaw (BIAS=132, CLIP=32635)
+function automatic [7:0] encode_ulaw(input signed [15:0] pcm);
+	reg [16:0] magnitude;
+	reg  [2:0] exponent;
+	reg  [3:0] mantissa;
+	integer    bitpos;
+	begin
+		magnitude = pcm[15] ? -{pcm[15], pcm} : {1'b0, pcm};
+		if (magnitude > 17'd32635) magnitude = 17'd32635;
+		magnitude = magnitude + 17'd132;
+		exponent  = 3'd0;
+		for (bitpos = 7; bitpos < 15; bitpos = bitpos + 1)
+			if (magnitude[bitpos]) exponent = 3'(bitpos - 7);
+		mantissa    = 4'(magnitude >> ({2'd0, exponent} + 5'd3));
+		encode_ulaw = ~{pcm[15], exponent, mantissa};
+	end
+endfunction
+
+localparam [31:0] SNDIN_SR = 32'd8012;
+reg  [31:0] si_acc;
+wire [32:0] si_sum  = {1'b0, si_acc} + {1'b0, SNDIN_SR};
+wire        si_tick = (si_sum >= CLK_HZ);
+reg   [1:0] si_cnt;
+reg  [23:0] si_bytes;
+wire  [7:0] si_ulaw = encode_ulaw(audio_in);
+wire  [7:0] st_snd_wr = ((st_snd & ~(SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE)) |
+                         (wdata[31:24] & (SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE))) &
+                        ~((wdata[29] && !sndout_active) ? (SNDOUT_DMA_UNDERRUN | SNDOUT_DMA_REQUEST) : 8'd0) &
+                        ~((wdata[25] && !sndin_active)  ? (SNDIN_DMA_OVERRUN  | SNDIN_DMA_REQUEST)  : 8'd0);
 
 // 1 us tick (the underrun poll) and the 44.1 kHz sample tick, both from the
 // real clock (fractional divider: add the rate, tick and subtract at CLK_HZ)
@@ -679,6 +780,9 @@ always_ff @(posedge clk) begin
 	if (reset) begin
 		st_snd <= 8'd0;
 		sndout_active <= 1'b0; snd_underrun <= 1'b0; sndout_mode <= 2'd0;
+		sndin_active <= 1'b0; sndin_overrun <= 1'b0;
+		si_acc <= 32'd0; si_cnt <= 2'd0; si_bytes <= 24'd0;
+		si_req <= 1'b0; si_wdata <= 32'd0; si_eval <= 1'b0;
 		repeat_phase <= 1'b0; repeat_frame <= 32'd0;
 		attenuation_l <= 6'd0; attenuation_r <= 6'd0;
 		volume_bits <= 5'd0; volume_shift <= 11'd0; gpo <= 8'd0;
@@ -687,8 +791,51 @@ always_ff @(posedge clk) begin
 		tick_d <= 1'b0; src_d <= 2'd0;
 	end
 	else begin
+		si_eval <= 1'b0;
 		uspresc <= us_tick ? '0 : uspresc + 1'd1;
 		sr_acc  <= sample_tick ? (sr_sum[31:0] - CLK_HZ) : sr_sum[31:0];
+
+		if (si_ack) begin
+			si_req <= 1'b0;
+			if (si_blkend && sndin_active) begin
+				st_snd <= st_snd | SNDIN_DMA_OVERRUN;
+				sndin_overrun <= 1'b1;
+			end
+		end
+
+		if (!sndin_active) begin
+			si_acc <= 32'd0;
+			si_cnt <= 2'd0;
+		end else begin
+			si_acc <= si_tick ? (si_sum[31:0] - CLK_HZ) : si_sum[31:0];
+			if (si_tick) begin
+				si_cnt   <= si_cnt + 2'd1;
+				si_bytes <= {si_bytes[15:0], si_ulaw};
+				if (si_cnt == 2'd3) begin
+					if (!si_avail || (si_req && !si_ack)) begin
+						st_snd <= st_snd | SNDIN_DMA_REQUEST | SNDIN_DMA_OVERRUN;
+						sndin_overrun <= 1'b1;
+						if (!si_avail) si_eval <= 1'b1;
+					end else begin
+						st_snd   <= st_snd | SNDIN_DMA_REQUEST;
+						si_wdata <= {si_bytes, si_ulaw};
+						si_req   <= 1'b1;
+					end
+				end
+			end
+		end
+
+		if (snd_loop_in) begin
+			if (!si_avail || (si_req && !si_ack)) begin
+				st_snd <= st_snd | SNDIN_DMA_REQUEST | SNDIN_DMA_OVERRUN;
+				sndin_overrun <= 1'b1;
+				if (!si_avail) si_eval <= 1'b1;
+			end else begin
+				st_snd   <= st_snd | SNDIN_DMA_REQUEST;
+				si_wdata <= data_w;
+				si_req   <= 1'b1;
+			end
+		end
 
 		// the queue and the tick
 		tick_d <= sample_tick;
@@ -722,15 +869,9 @@ always_ff @(posedge clk) begin
 
 		// KMS_Ctrl_Snd_Write (kms.c:639-653)
 		if (snd_ctrl_we) begin
-			if (wdata[29] && !sndout_active) begin
-				st_snd <= ((st_snd & ~(SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE)) |
-				           (wdata[31:24] & (SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE))) &
-				          ~(SNDOUT_DMA_UNDERRUN | SNDOUT_DMA_REQUEST);
-				snd_underrun <= 1'b0;
-			end
-			else
-				st_snd <= (st_snd & ~(SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE)) |
-				          (wdata[31:24] & (SNDOUT_DMA_ENABLE | SNDIN_DMA_ENABLE));
+			st_snd <= st_snd_wr;
+			if (wdata[29] && !sndout_active) snd_underrun  <= 1'b0;
+			if (wdata[25] && !sndin_active)  sndin_overrun <= 1'b0;
 		end
 
 		// the sound commands of kms_command_in (kms.c:556-631)
@@ -770,7 +911,20 @@ always_ff @(posedge clk) begin
 					snd_underrun <= 1'b0;
 				end
 			end
-			// ($C7 & $C7) == $03 sound in and $C7 ASNDOUT: nothing on this core
+			else if ((cmd & 8'hC7) == 8'h03) begin
+				if (cmd[3]) begin                                  // snd_start_input
+					sndin_active <= 1'b1;
+					si_cnt       <= 2'd0;
+					si_acc       <= 32'd0;
+				end
+				else begin                                         // snd_stop_input
+					sndin_active <= 1'b0;
+					si_req       <= 1'b0;
+					st_snd <= st_snd & ~(SNDIN_DMA_OVERRUN | SNDIN_DMA_REQUEST);
+					sndin_overrun <= 1'b0;
+				end
+			end
+			// $C7 ASNDOUT: nothing on this core
 		end
 
 		if (output_flush) begin
@@ -782,6 +936,8 @@ always_ff @(posedge clk) begin
 		if (snd_kreset) begin
 			st_snd <= 8'd0;
 			sndout_active <= 1'b0; snd_underrun <= 1'b0; sndout_mode <= 2'd0;
+			sndin_active <= 1'b0; sndin_overrun <= 1'b0;
+			si_req <= 1'b0; si_cnt <= 2'd0; si_acc <= 32'd0;
 			poll <= 16'd0;
 		end
 	end

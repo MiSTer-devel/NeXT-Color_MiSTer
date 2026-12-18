@@ -136,6 +136,18 @@ wire   [7:0] sd_buff_din;
 logic        sd_buff_wr = 0;
 wire         sd_busy, cd_fwd_stb;
 
+logic        flp_select = 0, flp_req = 0, flp_wr = 0;
+logic [10:0] flp_len = 0;
+wire   [9:0] flp_addr;
+wire         flp_bwe, flp_done;
+wire   [7:0] flp_bwdata;
+logic  [7:0] flp_bq = 0;
+logic  [7:0] flp_mem [0:511];
+always @(posedge clk) begin
+	flp_bq <= flp_mem[flp_addr[8:0]];
+	if (flp_bwe) flp_mem[flp_addr[8:0]] <= flp_bwdata;
+end
+
 tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.clk(clk), .reset(reset),
 	.stb(esp_stb), .we(esp_we), .addr(esp_addr), .be(esp_be), .wdata(esp_wdata),
@@ -148,7 +160,10 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.img_mounted(img_mounted), .img_readonly(1'b0), .img_size(img_size),
 	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(cd_fwd_stb)
+	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(cd_fwd_stb),
+	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
+	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
+	.flp_done(flp_done)
 );
 
 tc_tdma dma (
@@ -166,6 +181,7 @@ tc_tdma dma (
 	.er_req(1'b0), .er_wdata(32'd0), .er_n(3'd0), .er_ack(), .er_err(), .er_enable(),
 	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
+	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
 	.int_scsi_dma(int_scsi_dma), .int_snd_out_dma(int_snd_out_dma),
@@ -271,6 +287,7 @@ endtask
 logic  [7:0] disk [0:DISK_BLOCKS*512-1];
 logic [63:0] unit_size [0:3];           // next_mount_hook: bytes per unit
 logic  [7:0] win_buf [0:511];
+logic  [7:0] win_cmd_buf [0:511];
 int          sd_reads = 0, sd_writes = 0, win_reads = 0;
 
 function automatic logic [7:0] pat(input int b, input int k);
@@ -441,7 +458,8 @@ always @(posedge clk) begin
 		if (!hph) hph <= 1'b1;
 		else begin
 			hph <= 1'b0;
-			if (!hwin) disk[{hlba[11:0], sd_buff_addr[8:0]}] = sd_buff_din;
+			if (hwin) win_cmd_buf[sd_buff_addr[8:0]] = sd_buff_din;
+			else      disk[{hlba[11:0], sd_buff_addr[8:0]}] = sd_buff_din;
 			if (sd_buff_addr[8:0] == 9'd511) begin
 				sd_ack <= 1'b0;
 				hst <= H_IDLE;
@@ -1251,6 +1269,22 @@ task automatic post_scsi_tests();
 	check(!int_scsi, "INT_SCSI stays low with ENABLE_INT clear");
 endtask
 
+task automatic wait_esp_irq(output logic [7:0] st_o, output logic [7:0] ir_o);
+	int t;
+	begin
+		st_o = 8'h00; ir_o = 8'h00;
+		for (t = 0; t < 400; t++) begin
+			esp_r(6'h04, st_o);
+			if (st_o[7]) begin
+				esp_r(6'h05, ir_o);
+				return;
+			end
+			delay_us(2);
+		end
+		check(0, "wait_esp_irq timed out");
+	end
+endtask
+
 //----------------------------------------------------------------------------
 // the test
 //----------------------------------------------------------------------------
@@ -1598,6 +1632,238 @@ initial begin
 		check(dram[(DBUF + 32'h10 - 1 - DRAM_BASE) / 4] == 32'h5AA0A1A2,
 		      $sformatf("dsp: bytes written on their lanes: %08x", dram[(DBUF + 32'h10 - 1 - DRAM_BASE) / 4]));
 		tdma_w(P_CSR, 32'h0010_0000);
+	end
+
+	//------------------------------------------------------------
+	// floppy bfd path: exc_dispatch ($01001a06) leaves ESPCTRL_RESET ($02)
+	// latched in $02114020 across fc_send_cmd / fc_intr RMWs (ori.b / andi.b),
+	// so ESPCTRL_FLUSH arrives as $1E (MODE_DMA|DMA_READ|FLUSH|RESET) and
+	// must still pump 16 zero bytes into the 32-byte tail descriptor so
+	// dma_bytes_moved sees dh_start < Next < dh_stop.
+	//------------------------------------------------------------
+	$display("floppy bfd DMA + ESPCTRL_FLUSH with ESPCTRL_RESET latched");
+	begin : flpch
+		localparam logic [31:0] FBUF  = 32'h0432_0000;
+		localparam logic [31:0] FTAIL = 32'h0432_0400;
+		logic [7:0] b;
+		int k;
+		bit ok;
+
+		// exc_dispatch ($704): $02114020 = $02, $02114003 = $03
+		esp_w(6'h20, 8'h02);
+		esp_w(6'h03, 8'h03);
+		delay_us(600);
+
+		for (k = 0; k < 512; k++) flp_mem[k] = 8'((k * 7 + 8'h3D) & 8'hFF);
+		for (k = 0; k < 128; k++) dram[(FBUF - DRAM_BASE) / 4 + k] = 32'hDEAD_BEEF;
+		for (k = 0; k < 8;   k++) dram[(FTAIL - DRAM_BASE) / 4 + k] = 32'hCAFE_BABE;
+
+		// dma_start: main 512-byte buffer chained to 32-byte tailbuf
+		win_lo0 = FBUF;  win_hi0 = FBUF + 512;
+		win_lo1 = FTAIL; win_hi1 = FTAIL + 32;
+		win_any = 1'b1;
+		tdma_w(T_CSR,   32'h0094_0000);             // BUFRESET | RESET | DEV2M
+		tdma_w(T_NEXT,  FBUF);
+		tdma_w(T_LIMIT, FBUF + 512);
+		tdma_w(T_START, FTAIL);
+		tdma_w(T_STOP,  FTAIL + 32);
+		tdma_w(T_CSR,   32'h0007_0000);             // DEV2M | SETSUPDATE | SETENABLE
+
+		// 82077 requests sector DMA as soon as the 9th command byte lands,
+		// before fc_send_cmd finishes its ori.b #$08 / ori.b #$10 on $02114020.
+		flp_select = 1'b1;
+		flp_wr     = 1'b1;
+		flp_len    = 11'd512;
+		@(negedge clk); flp_req = 1'b1;
+		repeat (12) @(posedge clk);
+
+		esp_r(6'h20, b);
+		check(b == 8'h02, $sformatf("floppy: $02114020 kept $02 from $704, got %02x", b));
+		esp_w(6'h20, b | 8'h08);                    // $0A: DMA_READ | RESET mid-sector
+		esp_r(6'h20, b);
+		esp_w(6'h20, b | 8'h10);                    // $1A: MODE_DMA | DMA_READ | RESET mid-sector
+
+		fork
+			begin wait (flp_done); end
+			begin repeat (20000) @(posedge clk); end
+		join_any
+		disable fork;
+		check(flp_done, "floppy: read sector completed despite ESPCTRL_RESET RMW");
+		@(negedge clk); flp_req = 1'b0;
+		repeat (10) @(posedge clk);
+
+		tdma_r(T_CSR, v);
+		check((v & 32'h0F00_0000) == 32'h0900_0000, $sformatf("floppy: chained to tail descriptor: CSR %08x", v));
+		tdma_r(T_NEXT, v);
+		check(v == FTAIL, $sformatf("floppy: Next at tail dh_start %08x before flush, got %08x", FTAIL, v));
+
+		// fc_intr: 1x { ori.b #$04 ($1E); delay 5; andi.b #$FB ($1A); delay 5 }; andi.b #$EF ($0A)
+		esp_r(6'h20, b);
+		check(b == 8'h1A, $sformatf("floppy: pre-flush ctrl %02x", b));
+		esp_w(6'h20, b | 8'h04);                    // $1E: FLUSH | RESET!
+		delay_us(5);
+		esp_r(6'h20, b);
+		esp_w(6'h20, b & ~8'h04);                   // $1A
+		delay_us(5);
+		esp_r(6'h20, b);
+		esp_w(6'h20, b & ~8'h10);                   // $0A
+		repeat (40) @(posedge clk);
+
+		tdma_r(T_NEXT, v);
+		check(v == FTAIL + 16, $sformatf("floppy: FLUSH|$02 advanced Next to FTAIL+16 (%08x), got %08x", FTAIL + 16, v));
+
+		ok = 1'b1;
+		for (k = 0; k < 128 && ok; k++) begin
+			logic [31:0] exp_w;
+			exp_w = {flp_mem[4*k], flp_mem[4*k+1], flp_mem[4*k+2], flp_mem[4*k+3]};
+			ok = (dram[(FBUF - DRAM_BASE) / 4 + k] == exp_w);
+		end
+		check(ok, "floppy: 512 bytes in FBUF match 82077 sector data");
+		check(dram[(FTAIL - DRAM_BASE) / 4 + 0] == 32'd0 &&
+		      dram[(FTAIL - DRAM_BASE) / 4 + 3] == 32'd0 &&
+		      dram[(FTAIL - DRAM_BASE) / 4 + 4] == 32'hCAFE_BABE,
+		      "floppy: 16 zero-padded flush bytes written to FTAIL..FTAIL+15 only");
+
+		// memory -> floppy write sector with ESPCTRL_RESET latched in $02114020
+		for (k = 0; k < 512; k++) flp_mem[k] = 8'h00;
+		tdma_w(T_CSR,   32'h0090_0000);             // BUFRESET | RESET (M2DEV)
+		tdma_w(T_NEXT,  FBUF);
+		tdma_w(T_LIMIT, FBUF + 512);
+		tdma_w(T_CSR,   32'h0001_0000);             // SETENABLE (M2DEV)
+		flp_wr = 1'b0;
+		@(negedge clk); flp_req = 1'b1;
+		repeat (8) @(posedge clk);
+		esp_r(6'h20, b);
+		esp_w(6'h20, (b & ~8'h08) | 8'h10);         // $12: MODE_DMA | RESET mid-write
+		fork
+			begin wait (flp_done); end
+			begin repeat (20000) @(posedge clk); end
+		join_any
+		disable fork;
+		check(flp_done, "floppy: write sector completed despite ESPCTRL_RESET RMW");
+		@(negedge clk); flp_req = 1'b0;
+		repeat (10) @(posedge clk);
+		ok = 1'b1;
+		for (k = 0; k < 128 && ok; k++) begin
+			logic [31:0] got_w;
+			got_w = {flp_mem[4*k], flp_mem[4*k+1], flp_mem[4*k+2], flp_mem[4*k+3]};
+			ok = (got_w == dram[(FBUF - DRAM_BASE) / 4 + k]);
+		end
+		check(ok, "floppy: 512 bytes written from FBUF to 82077 sector buffer");
+
+		flp_select = 1'b0;
+		esp_w(6'h20, 8'h00);
+		tdma_w(T_CSR, 32'h0010_0000);
+		win_any = 1'b0;
+	end
+
+	//------------------------------------------------------------
+	// Review regression checks:
+	//   1) DMA select $C2 with MODE_DMA clear and TC > FIFO bytes
+	//   2) FORMAT UNIT (FmtData=1, IP=1) initialization pattern descriptor
+	//   3) Forwarded 10-byte CDB after 12-byte CDB clears cdb10/cdb11
+	//   4) Floppy timeout release clears queued dma_flush_count
+	//------------------------------------------------------------
+	$display("review edge cases: $C2 MODE_DMA=0, FORMAT IP=1, cdb10/11 clear, floppy flush release");
+	begin : rev_edges
+		logic [7:0] st, ir;
+		int k;
+
+		// (1) $C2 with MODE_DMA=0 and TC=32 > 3 FIFO bytes
+		esp_w(6'h20, 8'h00);                        // MODE_DMA clear
+		esp_w(6'h03, 8'h01);                        // flush FIFO
+		esp_w(6'h04, 8'(DISK_UNIT));
+		esp_w(6'h00, 8'd32); esp_w(6'h01, 8'd0);    // TC = 32
+		esp_w(6'h02, 8'h80);                        // IDENTIFY
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00);   // 2 of 6 CDB bytes
+		esp_w(6'h03, 8'hC2);                        // Select with ATN + DMA
+		wait_esp_irq(st, ir);
+		check(ir == 8'h18 && !st[4] && (st[2:0] == 3'd2),
+		      $sformatf("$C2 MODE_DMA=0 partial FIFO: st=%02x ir=%02x", st, ir));
+		for (k = 0; k < 4; k++) esp_w(6'h02, 8'h00);
+		esp_w(6'h03, 8'h10);                        // TI (PIO) remaining 4 CDB bytes
+		wait_esp_irq(st, ir);
+		check((st[2:0] == 3'd3), $sformatf("$C2 finish -> PHASE_ST: st=%02x", st));
+		esp_w(6'h03, 8'h11);                        // ICCS
+		wait_esp_irq(st, ir);
+		esp_r(6'h02, st); check(st == 8'h00, "TUR status GOOD");
+		esp_r(6'h02, st);
+		esp_w(6'h03, 8'h12);                        // MSG ACCEPTED
+		wait_esp_irq(st, ir);
+
+		// (2) FORMAT UNIT with FmtData=1 ($10) and IP=1 ($08 in defect header byte 1):
+		//     4B defect header (dl_len=4) + 4B IP descriptor (ip_len=2) + 2B pattern + 4B defect = 14B
+		esp_w(6'h03, 8'h01);
+		esp_w(6'h04, 8'(DISK_UNIT));
+		esp_w(6'h02, 8'h80);
+		esp_w(6'h02, 8'h04); esp_w(6'h02, 8'h10); esp_w(6'h02, 8'h00);
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00);
+		esp_w(6'h03, 8'h42);
+		wait_esp_irq(st, ir);
+		check(st[2:0] == 3'd0, $sformatf("FORMAT IP=1 -> PHASE_DO: st=%02x", st));
+		// Send first 8 bytes (defect header + IP descriptor): must stay in PHASE_DO
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h08); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h04);
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h01); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h02);
+		esp_w(6'h03, 8'h10);
+		wait_esp_irq(st, ir);
+		check(st[2:0] == 3'd0, $sformatf("FORMAT IP=1 stays PHASE_DO after 8B headers: st=%02x", st));
+		// Send remaining 6 bytes (2B pattern + 4B defect): must finish to PHASE_ST
+		for (k = 0; k < 6; k++) esp_w(6'h02, 8'(8'hA0 + k));
+		esp_w(6'h03, 8'h10);
+		wait_esp_irq(st, ir);
+		check(st[2:0] == 3'd3, $sformatf("FORMAT IP=1 -> PHASE_ST after 14B total: st=%02x", st));
+		esp_w(6'h03, 8'h11); wait_esp_irq(st, ir);
+		esp_r(6'h02, st); check(st == 8'h00, "FORMAT IP=1 status GOOD");
+		esp_r(6'h02, st);
+		esp_w(6'h03, 8'h12); wait_esp_irq(st, ir);
+
+		// (3) 12-byte forwarded CDB on CD (target 3) followed by 10-byte SYNCHRONIZE CACHE ($35) on disk
+		img_size = 64'd1024 * 64'd512;
+		@(negedge clk); img_mounted[3] = 1'b1;
+		@(negedge clk); img_mounted[3] = 1'b0;
+		repeat (4) @(posedge clk);
+		esp_w(6'h03, 8'h01);
+		esp_w(6'h04, 8'd3);
+		esp_w(6'h02, 8'h80);
+		esp_w(6'h02, 8'hA5); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00);
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h00);
+		esp_w(6'h02, 8'h00); esp_w(6'h02, 8'h01); esp_w(6'h02, 8'hAA); esp_w(6'h02, 8'h55);
+		esp_w(6'h03, 8'h42);
+		wait_esp_irq(st, ir);
+		check(win_cmd_buf[506] == 8'hAA && win_cmd_buf[507] == 8'h55, "12-byte CDB forwarded bytes 10..11");
+		esp_w(6'h03, 8'h11); wait_esp_irq(st, ir);
+		esp_r(6'h02, st); esp_r(6'h02, st);
+		esp_w(6'h03, 8'h12); wait_esp_irq(st, ir);
+
+		esp_w(6'h03, 8'h01);
+		esp_w(6'h04, 8'(DISK_UNIT));
+		esp_w(6'h02, 8'h80);
+		esp_w(6'h02, 8'h35);
+		for (k = 1; k < 10; k++) esp_w(6'h02, 8'h00);
+		esp_w(6'h03, 8'h42);
+		wait_esp_irq(st, ir);
+		check(win_cmd_buf[496] == 8'h35 && win_cmd_buf[506] == 8'h00 && win_cmd_buf[507] == 8'h00,
+		      $sformatf("10-byte CDB cleared stale cdb10/11: %02x %02x", win_cmd_buf[506], win_cmd_buf[507]));
+		esp_w(6'h03, 8'h11); wait_esp_irq(st, ir);
+		esp_r(6'h02, st); esp_r(6'h02, st);
+		esp_w(6'h03, 8'h12); wait_esp_irq(st, ir);
+
+		// (4) Floppy timeout release clears queued dma_flush_count so hard_reset returns to X_IDLE
+		tdma_w(T_CSR,   32'h0094_0000);
+		tdma_w(T_NEXT,  32'h0432_0000);
+		tdma_w(T_LIMIT, 32'h0432_0200);
+		tdma_w(T_CSR,   32'h0005_0000);             // DEV2M | SETENABLE (ch_room=1)
+		flp_select = 1'b1; flp_wr = 1'b1; flp_len = 11'd512;
+		@(negedge clk); flp_req = 1'b1;
+		repeat (6) @(posedge clk);
+		esp_w(6'h20, 8'h1C);                        // MODE_DMA | DMA_READ | FLUSH
+		@(negedge clk); flp_req = 1'b0; flp_select = 1'b0;  // 82077 timeout surrender
+		repeat (6) @(posedge clk);
+		esp_w(6'h20, 8'h02);                        // ESPCTRL_RESET
+		esp_w(6'h20, 8'h00);
+		tdma_w(T_CSR, 32'h0010_0000);
+		check(scsi.dma_flush_count == 4'd0 && !scsi.dma_flush_active && scsi.xst == 6'd0,
+		      "floppy timeout surrender cleared flush state and hard_reset reached X_IDLE");
 	end
 
 	//------------------------------------------------------------

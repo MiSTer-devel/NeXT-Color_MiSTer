@@ -138,6 +138,7 @@ end endgenerate
 
 wire  [2:0] sd_unit;
 wire [31:0] sd_lba;
+wire  [5:0] sd_blk_cnt;
 wire        sd_rd, sd_wr;
 reg  [13:0] sd_buff_addr = 0;
 reg   [7:0] sd_buff_dout = 0;
@@ -161,6 +162,7 @@ tc_machine machine
 	.ce(1'b1),
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
+	.dsp_ram96(1'b0),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),
@@ -201,12 +203,22 @@ tc_machine machine
 	.timestamp(timestamp),
 	.pot_on(pot_on),
 	.boot_cmd(boot_cmd),
+	.nv_present(1'b0),
+	.nv_load_start(1'b0),
+	.nv_load_done(1'b0),
+	.nv_wr(1'b0),
+	.nv_addr(6'd0),
+	.nv_wdata(8'd0),
+	.nv_rdata(),
+	.nv_dirty(),
+	.nv_owned(),
 
 	.img_mounted({2'b00, img_mounted[3:0]}),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
 	.sd_unit(sd_unit),
 	.sd_lba(sd_lba),
+	.sd_blk_cnt(sd_blk_cnt),
 	.sd_rd(sd_rd),
 	.sd_wr(sd_wr),
 	.sd_ack(sd_ack),
@@ -237,6 +249,7 @@ tc_machine machine
 
 	.led(led),
 	.reset_req(reset_req),
+	.audio_in(16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(dbg_berr),
@@ -442,6 +455,7 @@ localparam [31:0] WIN_BASE = 32'h7C00_0000;
 reg         sd_rd_act = 0, sd_wr_act = 0, sd_rphase = 0, sd_win = 0;
 reg   [2:0] sd_slot = 0;
 reg  [31:0] sd_blk = 0;
+reg  [13:0] sd_rd_end = 14'd511;
 integer     sd_hr, sd_reads = 0, sd_writes = 0;
 // +hostlat=<clocks>: Main answers a request only after this many clocks
 // (its poll cadence on hardware is about a millisecond; default: at once)
@@ -454,6 +468,7 @@ wire        q_rd    = q_flp ? fsd_rd : sd_rd;
 wire        q_wr    = q_flp ? fsd_wr : sd_wr;
 wire [31:0] q_lba   = q_flp ? fsd_lba : sd_lba;
 wire  [2:0] q_unit  = q_flp ? 3'd4 : sd_unit;
+wire [13:0] q_bytes = q_flp ? 14'd512 : (({8'd0, sd_blk_cnt} + 14'd1) << 9);
 wire  [7:0] m_din   = m_flp ? fsd_buff_din : sd_buff_din;
 wire        hl_ok   = (hl_cnt >= hostlat);
 always @(posedge clk_sys) begin
@@ -470,9 +485,12 @@ always @(posedge clk_sys) begin
 		m_flp        <= q_flp;
 		sd_rd_act    <= 1;
 		sd_buff_addr <= 0;
+		sd_rd_end    <= q_bytes - 14'd1;
 		sd_win       <= (q_lba >= WIN_BASE);
+		sd_slot      <= q_unit;
+		sd_blk       <= q_lba;
 		if (q_lba >= WIN_BASE)
-			sd_hr = host_fill({29'd0, q_unit}, q_lba, 512);
+			sd_hr = host_fill({29'd0, q_unit}, q_lba, {18'd0, q_bytes});
 		else begin
 			sd_hr = disk_read({29'd0, q_unit}, q_lba);
 			sd_reads = sd_reads + 1;
@@ -483,14 +501,20 @@ always @(posedge clk_sys) begin
 	end
 	else if (m_ack && sd_rd_act) begin
 		if (!sd_buff_wr) begin
-			sd_buff_dout <= sd_win ? host_byte({18'd0, sd_buff_addr}) : disk_byte({18'd0, sd_buff_addr});
+			sd_buff_dout <= sd_win ? host_byte({18'd0, sd_buff_addr}) : disk_byte({23'd0, sd_buff_addr[8:0]});
 			sd_buff_wr   <= 1;
-			if (sd_buff_addr == 14'd511) begin
+			if (sd_buff_addr == sd_rd_end) begin
 				m_ack     <= 0;
 				sd_rd_act <= 0;
 			end
 		end
-		else if (sd_buff_addr != 14'd511) sd_buff_addr <= sd_buff_addr + 1'd1;
+		else if (sd_buff_addr != sd_rd_end) begin
+			sd_buff_addr <= sd_buff_addr + 1'd1;
+			if (!sd_win && sd_buff_addr[8:0] == 9'h1FF) begin
+				sd_blk <= sd_blk + 32'd1;
+				sd_hr = disk_read({29'd0, sd_slot}, sd_blk + 32'd1);
+			end
+		end
 	end
 	else if (sd_idle && q_wr && hl_ok) begin
 		m_ack        <= 1;

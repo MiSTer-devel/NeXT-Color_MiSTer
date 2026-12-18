@@ -215,7 +215,7 @@ logic [31:0] dc1_upd, dc1_upd2, dc2_upd, dc2_upd2, ex_upd, ex_upd2;
 // values (AG address updates, EX results), the back file the architectural
 // ones (WB).  fv[r] says the front copy of r is current; a redirect or an
 // exception clears fv, so every register reads the back file again -- no
-// copy.  Five read ports at AG: base, index, upd2 register, A, B.
+// copy.  Four read ports at AG: base, index, upd2/B, A.
 logic [31:0] fv;
 // an FPU uop may act once it is the oldest in flight -- or when the one at
 // WB is an earlier uop of its own instruction that commits: no exception
@@ -241,8 +241,8 @@ logic  [2:0] fwe, bwe;
 logic  [1:0] fwe_ag;           // fwe[0..1] without the advance (AG holds an update)
 logic  [4:0] fwa [3], bwa [3];
 logic [31:0] fwd [3], bwd [3];
-logic  [4:0] rra [5];
-logic [31:0] frd [5], brd [5], rrd [5];
+logic  [4:0] rra [4];
+logic [31:0] frd [4], brd [4], rrd [4];
 logic  [4:0] ccr_f, ccr_b;
 
 // special registers (architectural, written at WB)
@@ -380,8 +380,8 @@ wire [31:0] dc2_capv = dc2_u.a_sxw ? {{16{dm_ldata_al[15]}}, dm_ldata_al[15:0]} 
 
 assign ag_hold = ag_interlock;
 
-ap68040_rf #(.NR(5)) rff (.clk(clk), .we(fwe), .wa(fwa), .wd(fwd), .ra(rra), .rd(frd));
-ap68040_rf #(.NR(5), .NW(2)) rfb (.clk(clk), .we(bwe), .wa(bwa), .wd(bwd), .ra(rra), .rd(brd));
+ap68040_rf #(.NR(4)) rff (.clk(clk), .we(fwe), .wa(fwa), .wd(fwd), .ra(rra), .rd(frd));
+ap68040_rf #(.NR(4), .NW(2)) rfb (.clk(clk), .we(bwe), .wa(bwa), .wd(bwd), .ra(rra), .rd(brd));
 // AG's base and index are read as the uop enters AG (ports 0/1 address
 // the incoming uop) and kept in registers, so AG's address adders, and the
 // data cache's set index after them, start from flip-flops
@@ -398,11 +398,21 @@ always_ff @(posedge clk)
 		$display("FAIL: the skid's copy sk_vr %b differs from sk_v %b", sk_vr, sk_v);
 		$finish;
 	end
+always_ff @(posedge clk)
+	if (nreset && ag_v && ag_u.upd2_v && ag_u.b_src == OS_REG) begin
+		$display("FAIL: a uop with both upd2 and a register B operand (pc %h)", ag_u.pc);
+		$finish;
+	end
 // synthesis translate_on
-assign rra[2] = ag_u.upd2_reg;
+// Port 2 is time-shared between upd2_reg and b_reg: across the microcode ROM
+// (rtl/ap68040/gen/ap68040_upkg.sv), upd2_v is asserted only by the six
+// double-update micro-ops (CAS2/MOVEP/post-index updates), none of which read
+// a register B operand (b_src == OS_REG).  Sharing rra[2] shrinks both rff
+// and rfb from 5 read ports to 4 (~180 Cyclone V ALMs saved) while keeping
+// the invariant continuously checked in simulation above.
+assign rra[2] = ag_u.upd2_v ? ag_u.upd2_reg : ag_u.b_reg;
 assign rra[3] = ag_u.a_reg;
-assign rra[4] = ag_u.b_reg;
-always_comb for (int i = 0; i < 5; i++) rrd[i] = fv[rra[i]] ? frd[i] : brd[i];
+always_comb for (int i = 0; i < 4; i++) rrd[i] = fv[rra[i]] ? frd[i] : brd[i];
 
 logic [31:0] agb_q, agx_q;     // the base, and the index sign-extended and scaled
 wire  [31:0] ag_base = agb_q;
@@ -463,7 +473,7 @@ endfunction
 
 wire [31:0] ag_a = ag_u.a_upd ? ag_updv : opnd(ag_u.a_src, ag_u.a_reg, rrd[3], ag_u.imm, ag_u.a_sxw);
 wire [31:0] ag_immb = {{15{ag_u.imm_b[16]}}, ag_u.imm_b};   // the B immediate extended
-wire [31:0] ag_b = ag_u.b_upd ? ag_updv : opnd(ag_u.b_src, ag_u.b_reg, rrd[4], ag_immb, 1'b0);
+wire [31:0] ag_b = ag_u.b_upd ? ag_updv : opnd(ag_u.b_src, ag_u.b_reg, rrd[2], ag_immb, 1'b0);
 
 // AG's early result: MOVE, ADD, SUB, AND, OR, EOR and LSL/ASL by an
 // immediate count, from register or immediate operands whose values are
@@ -496,7 +506,7 @@ always_comb begin
 			else ea_ok = 1'b0;
 		end
 	end
-	eb_v  = (ag_u.b_src == OS_REG) ? rrd[4] : (ag_u.b_src == OS_IMM) ? ag_immb : 32'd0;
+	eb_v  = (ag_u.b_src == OS_REG) ? rrd[2] : (ag_u.b_src == OS_IMM) ? ag_immb : 32'd0;
 	eb_ok = 1'b1;
 	if (ag_u.b_src == OS_REG) begin
 		w = yw(ag_u.b_reg);

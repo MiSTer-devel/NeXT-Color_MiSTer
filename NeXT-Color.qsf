@@ -48,7 +48,7 @@ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
-set_global_assignment -name SEED 7
+set_global_assignment -name SEED 5
 
 # Fitter recipe and build switches from MacQuadra800_MiSTer (its release recipe,
 # minus MISTER_DISABLE_SHADOWMASK and the other switches that need its patched sys/,
@@ -144,6 +144,32 @@ set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
 # snoop on 6/6 (524-528 s); 20261010 4/4.
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
 set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|tc_machine:machine|next_ap68040:cpu|ap68040:cpu"
+# 26 MHz machine-bus peripherals (38.46 ns period, >1.0 ns setup slack): enable
+# AUTO_RESOURCE_SHARING ON (Quartus defaults it off, duplicating adders and
+# comparators across FSM branches) and disable physical-synthesis register
+# retiming so Quartus does not duplicate flip-flops where timing is already met.
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_dsp56k:dsp"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_dsp56k:dsp"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scsi:esp"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scsi:esp"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_floppy:floppy"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_floppy:floppy"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_enet_bridge:enet_bridge"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_enet_bridge:enet_bridge"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_tdma:dma"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_tdma:dma"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_kms:kms"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_kms:kms"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_enet:enet"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_enet:enet"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scc:scc"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scc:scc"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_scr:scr"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_scr:scr"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|next_audio_adc:adc_input"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|next_audio_adc:adc_input"
 
 #set_global_assignment -name VERILOG_MACRO "MISTER_FB=1"
 

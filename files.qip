@@ -30,6 +30,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_timers.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_bt463.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_kms.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_sound_output.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_audio_adc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_enet.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/z8530_scc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_scc.sv
@@ -44,6 +45,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/dsp56k/dsp56k_agu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/dsp56k/dsp56k_core.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/dsp56k/next_dsp_periph.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tc_scsi.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_cd_audio.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_floppy.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_enet_bridge.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/next_ddram_arb.sv
