@@ -104,13 +104,20 @@ module dsp56k_alu (
     endfunction
 
     // ------------------------------------------------------------------
-    // pre-stage (first clock)
+    // pre-stage (first clock) and stationary operand muxing (E1 / EL)
     // ------------------------------------------------------------------
-    wire [55:0] d_in = op[3] ? b : a;
+    // The core holds accumulators A/B and input registers X0/X1/Y0/Y1 stable
+    // from E1 through EL, so muxing op_mux = pre_en ? op : op_q feeds both the
+    // E1 pre-adder and EL logical/flag paths directly without registering
+    // separate 56-bit d_q or 24-bit r24_q pipeline copies (-80 FFs).  Flags
+    // E/U/Z/N are evaluated once via do_euzn at the end of the EL mux tree.
+    reg  [7:0]  op_q;
+    wire [7:0]  op_mux = pre_en ? op : op_q;
+    wire [55:0] d_in = op_mux[3] ? b : a;
     wire [55:0] o_in = op[3] ? a : b;
     reg  [23:0] r24;
     always @* begin
-        case (op[5:4])
+        case (op_mux[5:4])
             2'd0: r24 = x0;
             2'd1: r24 = y0;
             2'd2: r24 = x1;
@@ -211,17 +218,13 @@ module dsp56k_alu (
         end
     end
 
-    reg  [7:0]  op_q;
-    reg  [55:0] d_q, dpre_q, spre_q;
-    reg  [23:0] r24_q;
+    reg  [55:0] dpre_q, spre_q;
     reg         c_pre_q, v_pre_q, sub_q;
     always @(posedge clk) begin
         if (pre_en) begin
             op_q    <= op;
-            d_q     <= d_in;
             dpre_q  <= dpre;
             spre_q  <= spre;
-            r24_q   <= r24;
             c_pre_q <= c_pre;
             v_pre_q <= v_pre;
             sub_q   <= sub_pre;
@@ -253,20 +256,22 @@ module dsp56k_alu (
     wire        v_dec  = mr[55] & ~dec_r[55];
     wire [55:0] rnd_r  = rnd_mask(sec57[55:0], sr);
 
-    wire        d_ovf = (d_q == 56'h80000000000000);
-    wire [23:0] d1 = d_q[47:24];
+    wire        d_ovf = (d_in == 56'h80000000000000);
+    wire [23:0] d1 = d_in[47:24];
 
     reg  [23:0] l24;
+    reg         do_euzn;
     always @* begin
-        wr_d   = 1'b0;
-        res    = d_q;
-        sr_out = sr;
-        l24    = d1;
+        wr_d    = 1'b0;
+        res     = d_in;
+        sr_out  = sr;
+        l24     = d1;
+        do_euzn = 1'b0;
         if (op_q[7]) begin
             // mpy / mpyr / mac / macr
             wr_d = 1'b1;
             res  = op_q[0] ? rnd_r : mr;
-            sr_out = euzn(sr, res);
+            do_euzn = 1'b1;
             if (op_q[1]) begin
                 sr_out[1] = v_m;
                 if (v_m) sr_out[6] = 1'b1;
@@ -276,25 +281,24 @@ module dsp56k_alu (
         end else if (op_q[6]) begin
             case (op_q[2:0])
                 3'd0, 3'd4: begin                         // add / sub
-                    wr_d = 1'b1; res = mr;
-                    sr_out = euzn(sr, mr);
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 3'd1: begin                               // tfr
                     wr_d = 1'b1; res = spre_q;
                 end
                 3'd5, 3'd7: begin                         // cmp / cmpm
-                    sr_out = euzn(sr, mr);
+                    res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 default: begin                            // or / eor / and
                     wr_d = 1'b1;
                     case (op_q[2:0])
-                        3'd2: l24 = d1 | r24_q;
-                        3'd3: l24 = d1 ^ r24_q;
-                        default: l24 = d1 & r24_q;
+                        3'd2: l24 = d1 | r24;
+                        3'd3: l24 = d1 ^ r24;
+                        default: l24 = d1 & r24;
                     endcase
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[3] = l24[23];
                     sr_out[2] = (l24 == 24'd0);
                     sr_out[1] = 1'b0;
@@ -305,33 +309,29 @@ module dsp56k_alu (
                 5'b00_000: ;                              // move / undefined
                 5'b00_001: begin wr_d = 1'b1; res = spre_q; end   // tfr acc
                 5'b00_010, 5'b00_110: begin               // addr / subr
-                    wr_d = 1'b1; res = mr;
-                    sr_out = euzn(sr, mr);
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q | c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 5'b00_011: begin                          // tst
-                    sr_out = euzn(sr, d_q);
+                    do_euzn = 1'b1;
                     sr_out[1] = 1'b0;
                 end
                 5'b00_100: ;                              // undefined
                 5'b00_101, 5'b00_111: begin               // cmp / cmpm
-                    sr_out = euzn(sr, mr);
+                    res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 5'b01_000, 5'b01_100,                     // add / sub acc
                 5'b10_000, 5'b10_100,                     // add / sub x
                 5'b11_000, 5'b11_100: begin               // add / sub y
-                    wr_d = 1'b1; res = mr;
-                    sr_out = euzn(sr, mr);
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 5'b01_001: begin                          // rnd
-                    wr_d = 1'b1; res = rnd_r;
-                    sr_out = euzn(sr, rnd_r);
+                    wr_d = 1'b1; res = rnd_r; do_euzn = 1'b1;
                 end
                 5'b01_010, 5'b01_110: begin               // addl / subl
-                    wr_d = 1'b1; res = mr;
-                    sr_out = euzn(sr, mr);
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q | c_m;
                     sr_out[1] = v_pre_q | v_m;
                     if (v_pre_q | v_m) sr_out[6] = 1'b1;
@@ -344,77 +344,70 @@ module dsp56k_alu (
                 5'b01_101: ;                              // undefined
                 5'b01_111: begin                          // not
                     wr_d = 1'b1; l24 = ~d1;
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[3] = l24[23]; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b10_001, 5'b11_001: begin               // adc
-                    wr_d = 1'b1;
+                    wr_d = 1'b1; do_euzn = 1'b1;
                     if (sr[0]) begin
                         res = inc_r;
-                        sr_out = euzn(sr, inc_r);
                         sr_out[0] = c_m | c_inc; sr_out[1] = v_m | v_inc;
                         if (v_m | v_inc) sr_out[6] = 1'b1;
                     end else begin
                         res = mr;
-                        sr_out = euzn(sr, mr);
                         sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                     end
                 end
                 5'b10_101, 5'b11_101: begin               // sbc
-                    wr_d = 1'b1;
+                    wr_d = 1'b1; do_euzn = 1'b1;
                     if (sr[0]) begin
                         res = dec_r;
-                        sr_out = euzn(sr, dec_r);
                         sr_out[0] = c_m | c_dec; sr_out[1] = v_m | v_dec;
                         if (v_m | v_dec) sr_out[6] = 1'b1;
                     end else begin
                         res = mr;
-                        sr_out = euzn(sr, mr);
                         sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                     end
                 end
                 5'b10_010: begin                          // asr
-                    wr_d = 1'b1; res = dpre_q;
-                    sr_out = euzn(sr, dpre_q);
+                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q; sr_out[1] = 1'b0;
                 end
                 5'b11_010: begin                          // asl
-                    wr_d = 1'b1; res = dpre_q;
-                    sr_out = euzn(sr, dpre_q);
+                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q; sr_out[1] = v_pre_q; if (v_pre_q) sr_out[6] = 1'b1;
                 end
                 5'b10_011: begin                          // lsr
                     wr_d = 1'b1; l24 = {1'b0, d1[23:1]};
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[0] = d1[0]; sr_out[3] = 1'b0; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b11_011: begin                          // lsl
                     wr_d = 1'b1; l24 = {d1[22:0], 1'b0};
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[0] = d1[23]; sr_out[3] = l24[23]; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b10_111: begin                          // ror
                     wr_d = 1'b1; l24 = {sr[0], d1[23:1]};
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[0] = d1[0]; sr_out[3] = d1[0]; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b11_111: begin                          // rol
                     wr_d = 1'b1; l24 = {d1[22:0], sr[0]};
-                    res = {d_q[55:48], l24, d_q[23:0]};
+                    res = {d_in[55:48], l24, d_in[23:0]};
                     sr_out[0] = d1[23]; sr_out[3] = l24[23]; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b10_110: begin                          // abs
-                    wr_d = 1'b1; res = dpre_q;
+                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
                     sr_out[1] = d_ovf; if (d_ovf) sr_out[6] = 1'b1;
-                    sr_out = euzn(sr_out, dpre_q);
                 end
                 5'b11_110: begin                          // neg
-                    wr_d = 1'b1; res = mr;
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[1] = d_ovf; if (d_ovf) sr_out[6] = 1'b1;
-                    sr_out = euzn(sr_out, mr);
                 end
                 default: ;
             endcase
         end
+        if (do_euzn) sr_out = euzn(sr_out, res);
     end
 endmodule

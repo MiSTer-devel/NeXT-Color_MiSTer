@@ -30,6 +30,10 @@ wire        ack, irq, txd_a;
 reg         rxd_a = 1;
 reg         uart_b = 0;      // NeXT-Color.sv status[9]: port B on the UART
 
+// the MiSTer UART as NeXT-Color.sv routes it (status[9] = uart_b)
+wire ch_txd_a, ch_txd_b;
+assign txd_a = uart_b ? ch_txd_b : ch_txd_a;
+
 tc_scc #(.CLK_HZ(CLK_HZ)) dut (
 	.clk(clk), .reset(reset),
 	.stb(stb), .we(we), .a2(a2), .be(be), .wdata(wdata),
@@ -37,10 +41,6 @@ tc_scc #(.CLK_HZ(CLK_HZ)) dut (
 	.irq(irq),
 	.txd_a(ch_txd_a), .rxd_a(uart_b ? 1'b1 : rxd_a),
 	.txd_b(ch_txd_b), .rxd_b(uart_b ? rxd_a : 1'b1));
-
-// the MiSTer UART as NeXT-Color.sv routes it (status[9] = uart_b)
-wire ch_txd_a, ch_txd_b;
-assign txd_a = uart_b ? ch_txd_b : ch_txd_a;
 
 integer errors = 0;
 

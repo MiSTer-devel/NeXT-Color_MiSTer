@@ -55,6 +55,8 @@ module tc_dsp56k #(
 	output reg        ack,
 	// SCR2 (tc_scr scr2_out)
 	input      [31:0] scr2,
+	// 0 = 24 KB (8K words), 1 = 96 KB (32K words) external DSP SRAM
+	input             dsp_ram96,
 	// -> interrupt status bit 14 (INT_DSP_L4)
 	output            int_dsp,
 	// the PC chip's DSP DMA channel (tc_tdma dd_*)
@@ -109,7 +111,7 @@ dsp56k_core u_core (
 	.clk(clk), .rst(core_rst),
 	.run(running), .run_start(run_start), .boot_pos(boot_pos),
 	.boot_we(boot_we), .boot_addr(boot_addr), .boot_data(boot_data),
-	.start_direct(run_direct), .start_mode(dsp_mode), .mem_en(mem_en), .irqb(irqb),
+	.start_direct(run_direct), .start_mode(dsp_mode), .mem_en(mem_en), .dsp_ram96(dsp_ram96), .irqb(irqb),
 	.perx_rd(perx_rd), .perx_wr(perx_wr), .perx_addr(perx_addr),
 	.perx_wdata(perx_wdata), .perx_rdata(perx_rdata),
 	.pery_rd(pery_rd), .pery_wr(pery_wr), .pery_addr(pery_addr),

@@ -79,6 +79,7 @@ module dsp56k_core (
     input             start_direct,   // run_start without the bootstrap (NeXT mode 0 / 2)
     input       [1:0] start_mode,
     input             mem_en,         // external RAM present (NeXT SCR2 DSP_MEM_EN)
+    input             dsp_ram96,      // 0: 8K words (24 KB), 1: 32K words (96 KB NeXT expansion)
     input             irqb,           // IRQB request, one clock (NeXT DMA block end)
 
     // X peripheral port (X:$FFC0-$FFFF) and Y peripheral port (Y:$FFC0-$FFFF)
@@ -145,9 +146,11 @@ module dsp56k_core (
     reg [23:0] a0 /*verilator public_flat_rw*/, a1 /*verilator public_flat_rw*/;
     reg [23:0] b0 /*verilator public_flat_rw*/, b1 /*verilator public_flat_rw*/;
     reg  [7:0] a2 /*verilator public_flat_rw*/, b2 /*verilator public_flat_rw*/;
+`ifdef VERILATOR
     reg [15:0] rr [0:7] /*verilator public_flat_rw*/;
     reg [15:0] nn [0:7] /*verilator public_flat_rw*/;
     reg [15:0] mm [0:7] /*verilator public_flat_rw*/;
+`endif
     reg [15:0] sr /*verilator public_flat_rw*/;
     reg  [7:0] omr /*verilator public_flat_rw*/;
     reg  [5:0] sp /*verilator public_flat_rw*/;
@@ -164,7 +167,8 @@ module dsp56k_core (
     reg        loop_rep /*verilator public_flat_rw*/, pc_on_rep /*verilator public_flat_rw*/;
     reg  [1:0] int_state /*verilator public_flat_rw*/;
     reg  [2:0] int_cnt /*verilator public_flat_rw*/;
-    reg [15:0] int_fetch /*verilator public_flat_rw*/, int_save_pc /*verilator public_flat_rw*/;
+    reg  [4:0] int_vec /*verilator public_flat_rw*/;
+    reg [15:0] int_save_pc /*verilator public_flat_rw*/;
     reg  [1:0] int_ipl /*verilator public_flat_rw*/;
     reg  [5:0] agu_reg /*verilator public_flat_rw*/;
     reg [15:0] agu_val /*verilator public_flat_rw*/;
@@ -202,10 +206,10 @@ module dsp56k_core (
         .we_b(pint_we_b), .addr_b(pint_addr_b), .d_b(pint_d_b), .q_b(pint_q_b));
 
     reg         ext_we_a, ext_we_b;
-    reg  [12:0] ext_addr_a, ext_addr_b;
+    reg  [14:0] ext_addr_a, ext_addr_b;
     reg  [23:0] ext_d_a, ext_d_b;
     wire [23:0] ext_q_a, ext_q_b;
-    dsp_ram_tdp #(.AW(13), .DW(24)) u_ext (
+    dsp_ram_tdp #(.AW(15), .DW(24)) u_ext (
         .clk(clk),
         .we_a(ext_we_a && mem_en), .addr_a(ext_addr_a), .d_a(ext_d_a), .q_a(ext_q_a),
         .we_b(ext_we_b && mem_en), .addr_b(ext_addr_b), .d_b(ext_d_b), .q_b(ext_q_b));
@@ -257,29 +261,99 @@ module dsp56k_core (
         .c_bit(d1_bit), .c_jb(d1_jb), .c_bwr(d1_bwr), .c_do(d1_do), .c_rep(d1_rep),
         .c_movem(d1_movem), .bitop(d1_bitop), .jb_set(d1_jb_set), .jb_sub(d1_jb_sub));
 
-    // registered-opcode decoder (later clocks, EL)
-    wire [6:0] dq_cls;  wire [3:0] dq_pk;  wire dq_ispm, dq_alu_und;
-    wire dq_ea1_used, dq_ea2_used, dq_ea6, dq_ea_m6, dq_ea_imm, dq_ea_xtra, dq_acc_delay;
-    wire [2:0] dq_ea1_mode, dq_ea1_rn, dq_ea2_mode, dq_ea2_rn;
-    wire dq_bitaa, dq_bitea, dq_bitpp, dq_bitrg, dq_jbaa, dq_jbea, dq_jbpp, dq_jbrg;
-    wire dq_bit, dq_jb, dq_bwr, dq_do, dq_rep, dq_movem, dq_jb_set, dq_jb_sub;
-    wire [1:0] dq_bitop;
-    dsp56k_dec u_decq (
-        .ir(ir_q), .cls(dq_cls), .ispm(dq_ispm), .pk(dq_pk), .alu_und(dq_alu_und),
-        .ea1_used(dq_ea1_used), .ea1_mode(dq_ea1_mode), .ea1_rn(dq_ea1_rn),
-        .ea2_used(dq_ea2_used), .ea2_mode(dq_ea2_mode), .ea2_rn(dq_ea2_rn),
-        .ea6(dq_ea6), .ea_m6(dq_ea_m6), .ea_imm(dq_ea_imm), .ea_xtra(dq_ea_xtra),
-        .acc_delay(dq_acc_delay),
-        .c_bitaa(dq_bitaa), .c_bitea(dq_bitea), .c_bitpp(dq_bitpp), .c_bitrg(dq_bitrg),
-        .c_jbaa(dq_jbaa), .c_jbea(dq_jbea), .c_jbpp(dq_jbpp), .c_jbrg(dq_jbrg),
-        .c_bit(dq_bit), .c_jb(dq_jb), .c_bwr(dq_bwr), .c_do(dq_do), .c_rep(dq_rep),
-        .c_movem(dq_movem), .bitop(dq_bitop), .jb_set(dq_jb_set), .jb_sub(dq_jb_sub));
+    // Registered subset of u_dec1 outputs (24 bits captured on E1 and reused
+    // across multi-cycle execution and EL writeback), eliminating a second
+    // combinational dsp56k_dec instance (u_decq) on ir_q.
+    reg  [6:0] dq_cls;
+    reg  [3:0] dq_pk;
+    reg        dq_ispm, dq_alu_und;
+    reg        dq_ea_m6, dq_ea_imm;
+    reg        dq_bitrg, dq_jbrg;
+    reg        dq_jb, dq_bwr, dq_do, dq_jb_set, dq_jb_sub;
+    reg  [1:0] dq_bitop;
+
+    // Dual parallel X:/Y: moves (PK_XYXY, where DSP56000UM restricts the two
+    // pointers to opposite halves R0..R3 vs R4..R7, modes 1..4) evaluate EA1
+    // on E1 (cyc == 0) and time-multiplex u_agu1 onto cyc == 1 for EA2's
+    // post-update (mode 4's base address is read directly via rr_p1 on E1),
+    // eliminating the second AGU instance (u_agu2).
+    reg        ea2_pend;
+    reg  [2:0] ea2_rn_q, ea2_mode_q;
+    wire       ea2_do = (state == ST_EXEC) && (cyc == 7'd1) && ea2_pend;
 
     // ------------------------------------------------------------------
-    // AGU (dsp_calc_ea / dsp_update_rn*), E1
+    // AGU register files (R, N, M) in MLAB LUT RAM (1W each)
     // ------------------------------------------------------------------
-    // the address update itself (Hatari dsp_update_rn*) is dsp56k_agu_upd
-    // (dsp56k_agu.sv), one per address unit, its adders in DSP blocks
+    // Storing R0..R7, N0..N7, and M0..M7 in 1-write MLAB LUT-RAMs (with an
+    // 8-bit reset-validity mask returning 0x0000 for R/N and 0xFFFF for M on
+    // reset) replaces 24 x 16-bit FF banks and wide 8:1 read/write mux trees.
+    // All four R-write sources (bootstrap R0 load, E1 EA1 update, cyc==1 EA2
+    // update, and EL register move) occur on mutually exclusive cycles.
+    reg  [5:0] sreg;
+    reg        sreg_lim;
+    reg  [2:0] el_w_rn;
+    always @* begin
+        if (dq_ispm)
+            el_w_rn = (dq_pk == PK_RR) ? ir_q[10:8] : ir_q[18:16];
+        else case (dq_cls)
+            C_MOVEC_REG: el_w_rn = ir_q[15] ? ir_q[2:0] : ir_q[10:8];
+            C_MOVEP_0:   el_w_rn = ir_q[10:8];
+            default:     el_w_rn = ir_q[2:0];
+        endcase
+    end
+
+    wire [2:0] agu_rn   = ea2_do ? ea2_rn_q   : d1_ea1_rn;
+    wire [2:0] agu_mode = ea2_do ? ea2_mode_q : d1_ea1_mode;
+    wire [2:0] r_ra1    = e1 ? d1_ea2_rn : ir_q[10:8];
+    wire [2:0] rnm_ra2  = e1 ? sreg[2:0] : el_w_rn;
+
+    reg         el_rr_we, el_nn_we, el_mm_we;
+    reg   [2:0] el_rr_wa;
+    reg  [15:0] el_rr_wd;
+    reg   [5:0] w_num;
+    reg  [23:0] w_val;
+
+    wire        agu1_commit;
+    wire [15:0] agu1_newr;
+    wire [16:0] upd1;
+
+    wire        rr_we_boot = (state == ST_IDLE) && run_start && !start_direct;
+    wire        rr_we_e1   = (state == ST_EXEC) && e1 && agu1_commit;
+    wire        rr_we_ea2  = ea2_do && upd1[16];
+    wire        rr_we_el   = (state == ST_EXEC) && el && el_rr_we;
+    wire        rr_we      = rr_we_boot || rr_we_e1 || rr_we_ea2 || rr_we_el;
+    wire  [2:0] rr_wa      = rr_we_boot ? 3'd0      :
+                             rr_we_e1   ? d1_ea1_rn :
+                             rr_we_ea2  ? ea2_rn_q  : el_rr_wa;
+    wire [15:0] rr_wd      = rr_we_boot ? {6'd0, boot_pos} :
+                             rr_we_e1   ? agu1_newr        :
+                             rr_we_ea2  ? upd1[15:0]       : el_rr_wd;
+    wire        nn_we      = (state == ST_EXEC) && el && el_nn_we;
+    wire        mm_we      = (state == ST_EXEC) && el && el_mm_we;
+
+    wire [47:0] rr_q;
+    wire [31:0] nn_q, mm_q;
+    dsp56k_agu_rf #(.NP(3), .RST_VAL(16'h0000)) u_rr (
+        .clk(clk), .rst(rst), .we(rr_we), .wa(rr_wa), .wd(rr_wd),
+        .ra({rnm_ra2, r_ra1, agu_rn}), .q(rr_q));
+    dsp56k_agu_rf #(.NP(2), .RST_VAL(16'h0000)) u_nn (
+        .clk(clk), .rst(rst), .we(nn_we), .wa(w_num[2:0]), .wd(w_val[15:0]),
+        .ra({rnm_ra2, agu_rn}), .q(nn_q));
+    dsp56k_agu_rf #(.NP(2), .RST_VAL(16'hffff)) u_mm (
+        .clk(clk), .rst(rst), .we(mm_we), .wa(w_num[2:0]), .wd(w_val[15:0]),
+        .ra({rnm_ra2, agu_rn}), .q(mm_q));
+
+    wire [15:0] rr_p0 = rr_q[15:0];
+    wire [15:0] rr_p1 = rr_q[31:16];
+    wire [15:0] rr_p2 = rr_q[47:32];
+    wire [15:0] nn_p0 = nn_q[15:0];
+    wire [15:0] nn_p1 = nn_q[31:16];
+    wire [15:0] mm_p0 = mm_q[15:0];
+    wire [15:0] mm_p1 = mm_q[31:16];
+
+    // ------------------------------------------------------------------
+    // AGU (dsp_calc_ea / dsp_update_rn*), E1 (and cyc == 1 for PK_XYXY EA2)
+    // ------------------------------------------------------------------
 
     // modifier for an addressing mode
     function automatic [15:0] agu_md(input [2:0] mode, input [15:0] n_s);
@@ -313,26 +387,19 @@ module dsp56k_core (
     endfunction
 
     // AGU pipeline (Hatari agu_pipeline_reg[0] / val[0]) substitution
-    wire [15:0] r1_s = (agu_reg == {3'b010, d1_ea1_rn}) ? agu_val : rr[d1_ea1_rn];
-    wire [15:0] n1_s = (agu_reg == {3'b011, d1_ea1_rn}) ? agu_val : nn[d1_ea1_rn];
-    wire [15:0] m1_s = (agu_reg == {3'b100, d1_ea1_rn}) ? agu_val : mm[d1_ea1_rn];
-    wire [15:0] r2_s = (agu_reg == {3'b010, d1_ea2_rn}) ? agu_val : rr[d1_ea2_rn];
-    wire [15:0] n2_s = (agu_reg == {3'b011, d1_ea2_rn}) ? agu_val : nn[d1_ea2_rn];
-    wire [15:0] m2_s = (agu_reg == {3'b100, d1_ea2_rn}) ? agu_val : mm[d1_ea2_rn];
-    wire [16:0] upd1, upd2;
-    dsp56k_agu_upd u_agu1 (.r(r1_s), .md(agu_md(d1_ea1_mode, n1_s)), .m(m1_s), .u(upd1));
-    dsp56k_agu_upd u_agu2 (.r(r2_s), .md(agu_md(d1_ea2_mode, n2_s)), .m(m2_s), .u(upd2));
-    wire [32:0] agu1 = calc_ea(d1_ea1_mode, rr[d1_ea1_rn], r1_s, upd1, ew1[15:0]);
-    wire [32:0] agu2 = calc_ea(d1_ea2_mode, rr[d1_ea2_rn], r2_s, upd2, ew1[15:0]);
+    wire [15:0] r1_s = (agu_reg == {3'b010, agu_rn}) ? agu_val : rr_p0;
+    wire [15:0] n1_s = (agu_reg == {3'b011, agu_rn}) ? agu_val : nn_p0;
+    wire [15:0] m1_s = (agu_reg == {3'b100, agu_rn}) ? agu_val : mm_p0;
+    wire [15:0] r2_s = (agu_reg == {3'b010, d1_ea2_rn}) ? agu_val : rr_p1;
+    dsp56k_agu_upd u_agu1 (.r(r1_s), .md(agu_md(agu_mode, n1_s)), .m(m1_s), .u(upd1));
+    wire [32:0] agu1 = calc_ea(d1_ea1_mode, rr_p0, r1_s, upd1, ew1[15:0]);
     wire [15:0] agu1_addr = agu1[15:0];
-    wire [15:0] agu1_newr = agu1[31:16];
-    wire        agu1_commit = agu1[32] && d1_ea1_used && (d1_cls != C_LUA);
+    assign      agu1_newr = agu1[31:16];
+    assign      agu1_commit = agu1[32] && d1_ea1_used && (d1_cls != C_LUA);
     // address for an access issued in E1 (modes 0-4 use Rn, mode 6 the next
     // word); modes 5 and 7 are issued one clock later from agu1_addr
     wire [15:0] agu1_fast = (d1_ea1_mode == 3'd6) ? ew1[15:0] : r1_s;
-    wire [15:0] agu2_addr = agu2[15:0];
-    wire [15:0] agu2_newr = agu2[31:16];
-    wire        agu2_commit = agu2[32] && d1_ea2_used;
+    wire [15:0] agu2_addr = r2_s;
 
     // ------------------------------------------------------------------
     // limiter (dsp_pm_read_accu24)
@@ -363,8 +430,6 @@ module dsp56k_core (
     // (registers[A]).  R registers see this instruction's AGU update
     // (Hatari reads them after dsp_calc_ea).
     // ------------------------------------------------------------------
-    reg  [5:0] sreg;
-    reg        sreg_lim;
     reg [23:0] sval;
     reg        sval_l;
     always @* begin
@@ -390,9 +455,9 @@ module dsp56k_core (
             RG_B: if (sreg_lim) begin sval = lim_b[23:0]; sval_l = lim_b[24]; end
             6'h10, 6'h11, 6'h12, 6'h13, 6'h14, 6'h15, 6'h16, 6'h17:
                 sval = (agu1_commit && sreg[2:0] == d1_ea1_rn) ? {8'd0, agu1_newr}
-                                                                 : {8'd0, rr[sreg[2:0]]};
-            6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: sval = {8'd0, nn[sreg[2:0]]};
-            6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: sval = {8'd0, mm[sreg[2:0]]};
+                                                                 : {8'd0, rr_p2};
+            6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: sval = {8'd0, nn_p1};
+            6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: sval = {8'd0, mm_p1};
             RG_LCSAVE: sval = lcsave;
             RG_SR:  sval = {8'd0, sr};
             RG_OMR: sval = {16'd0, omr};
@@ -423,15 +488,14 @@ module dsp56k_core (
     reg        a1_en, a1_we, a2_en, a2_we, aw_en;
     reg  [1:0] a1_sp, aw_sp;      // 0 X, 1 Y, 2 P
     reg [15:0] a1_ao, a2_ao, aw_ao;   // address parts not from the AGU
-    reg [23:0] a1_wd, a2_wd;
     reg        a1_agu;            // a1_ad is the effective address (agu1)
     reg        aw_agu;            // aw_ad is the effective address (agu1)
     reg        lhit;              // dsp_pm_read_accu24 limited (sets SR.L)
     reg        ew_rd;             // instruction reads P:pc+1
     always @* begin
         reg [24:0] t1, t2;
-        a1_en = 1'b0; a1_we = 1'b0; a1_sp = 2'd0; a1_ao = 16'd0; a1_wd = 24'd0;
-        a2_en = 1'b0; a2_we = 1'b0; a2_ao = 16'd0; a2_wd = 24'd0;
+        a1_en = 1'b0; a1_we = 1'b0; a1_sp = 2'd0; a1_ao = 16'd0;
+        a2_en = 1'b0; a2_we = 1'b0; a2_ao = 16'd0;
         aw_en = 1'b0; aw_sp = 2'd0; aw_ao = 16'd0;
         a1_agu = 1'b0; aw_agu = 1'b0;
         lhit = 1'b0; ew_rd = d1_ea_m6 | d1_jb | d1_do;
@@ -444,13 +508,12 @@ module dsp56k_core (
                     a1_we = !ir1[15];
                     a1_sp = {1'b0, ir1[19]};
                     a1_ao = {10'd0, ir1[13:8]}; a1_agu = ir1[14];
-                    a1_wd = sval;
                     if (!ir1[15]) lhit = sval_l;
                 end
                 PK_0: begin
                     t1 = ir1[16] ? lim_b : lim_a;
                     a1_en = 1'b1; a1_we = 1'b1; a1_sp = {1'b0, ir1[15]};
-                    a1_ao = 16'd0; a1_agu = 1'b1; a1_wd = t1[23:0];
+                    a1_ao = 16'd0; a1_agu = 1'b1;
                     lhit = t1[24];
                 end
                 PK_1: begin
@@ -460,7 +523,6 @@ module dsp56k_core (
                     a1_en = !(ir1[15] && d1_ea_imm);
                     t1 = ir1[14] ? src_xab(ir1[17:16], y0, y1, lim_a, lim_b)
                                  : src_xab(ir1[19:18], x0, x1, lim_a, lim_b);
-                    a1_wd = t1[23:0];
                     t2 = (ir1[14] ? ir1[19] : ir1[17]) ? lim_b : lim_a;
                     lhit = (!ir1[15] && t1[24]) || t2[24];
                 end
@@ -470,28 +532,18 @@ module dsp56k_core (
                     a1_sp = 2'd0;
                     a1_ao = {10'd0, ir1[13:8]}; a1_agu = ir1[14];
                     a2_ao = a1_ao;
-                    case ({ir1[19], ir1[17:16]})
-                        3'd0: begin a1_wd = a1; a2_wd = a0; end
-                        3'd1: begin a1_wd = b1; a2_wd = b0; end
-                        3'd2: begin a1_wd = x1; a2_wd = x0; end
-                        3'd3: begin a1_wd = y1; a2_wd = y0; end
-                        3'd4: begin a1_wd = lim_a[23:0];
-                                    a2_wd = lim_a[24] ? (lim_a[23] ? 24'd0 : 24'hffffff) : a0;
-                                    if (!ir1[15]) lhit = lim_a[24]; end
-                        3'd5: begin a1_wd = lim_b[23:0];
-                                    a2_wd = lim_b[24] ? (lim_b[23] ? 24'd0 : 24'hffffff) : b0;
-                                    if (!ir1[15]) lhit = lim_b[24]; end
-                        3'd6: begin a1_wd = lim_a[23:0]; a2_wd = lim_b[23:0];
-                                    if (!ir1[15]) lhit = lim_a[24] | lim_b[24]; end
-                        default: begin a1_wd = lim_b[23:0]; a2_wd = lim_a[23:0];
-                                    if (!ir1[15]) lhit = lim_a[24] | lim_b[24]; end
+                    if (!ir1[15]) case ({ir1[19], ir1[17:16]})
+                        3'd4: lhit = lim_a[24];
+                        3'd5: lhit = lim_b[24];
+                        3'd6, 3'd7: lhit = lim_a[24] | lim_b[24];
+                        default: ;
                     endcase
                 end
                 PK_XYXY: begin
                     t1 = src_xab(ir1[19:18], x0, x1, lim_a, lim_b);
                     t2 = src_xab(ir1[17:16], y0, y1, lim_a, lim_b);
-                    a1_en = 1'b1; a1_we = !ir1[15]; a1_sp = 2'd0; a1_ao = 16'd0; a1_agu = 1'b1; a1_wd = t1[23:0];
-                    a2_en = 1'b1; a2_we = !ir1[22]; a2_ao = 16'd0; a2_wd = t2[23:0];
+                    a1_en = 1'b1; a1_we = !ir1[15]; a1_sp = 2'd0; a1_ao = 16'd0; a1_agu = 1'b1;
+                    a2_en = 1'b1; a2_we = !ir1[22]; a2_ao = 16'd0;
                     lhit = (!ir1[15] && t1[24]) || (!ir1[22] && t2[24]);
                 end
                 default: ;
@@ -512,20 +564,17 @@ module dsp56k_core (
                     a1_agu = (d1_cls == C_MOVEC_EA);
                     a1_we = !ir1[15];
                     a1_en = !(ir1[15] && d1_cls == C_MOVEC_EA && d1_ea_imm);
-                    a1_wd = sval;
                 end
                 C_MOVEC_REG: lhit = ir1[15] ? sval_l : 1'b0;
                 C_MOVEM_AA, C_MOVEM_EA: begin
                     a1_en = 1'b1; a1_sp = 2'd2; a1_we = !ir1[15];
                     a1_ao = {10'd0, ir1[13:8]};
                     a1_agu = (d1_cls == C_MOVEM_EA);
-                    a1_wd = sval;
                     if (!ir1[15]) lhit = sval_l;
                 end
                 C_MOVEP_0: begin
                     a1_en = 1'b1; a1_sp = {1'b0, ir1[16]}; a1_we = ir1[15];
                     a1_ao = {10'h3ff, ir1[5:0]};
-                    a1_wd = sval;
                     if (ir1[15]) lhit = sval_l;
                 end
                 C_MOVEP_1: begin
@@ -543,7 +592,7 @@ module dsp56k_core (
                     if (ir1[15]) begin
                         if (d1_ea_imm) begin  // #xxxxxx -> X/Y:pp
                             a1_en = 1'b1; a1_we = 1'b1; a1_sp = {1'b0, ir1[16]};
-                            a1_ao = {10'h3ff, ir1[5:0]}; a1_wd = ew1;
+                            a1_ao = {10'h3ff, ir1[5:0]};
                         end else begin        // X/Y:ea -> X/Y:pp
                             a1_en = 1'b1; a1_sp = {1'b0, ir1[6]}; a1_ao = 16'd0; a1_agu = 1'b1;
                             aw_en = 1'b1; aw_sp = {1'b0, ir1[16]}; aw_ao = {10'h3ff, ir1[5:0]};
@@ -576,10 +625,21 @@ module dsp56k_core (
         if (spc == 2'd2) region = (ad[15:9] == 7'h00) ? RG_PINT : RG_EXT;
         else region = xy_region(ad, we, dev);
     endfunction
-    // NeXT: 8K words; X/Y alias P unless A15, then Y low half, X high half
-    function automatic [12:0] ext_addr(input [1:0] spc, input [15:0] ad);
-        if (spc != 2'd2 && ad[15]) ext_addr = {spc == 2'd0, ad[11:0]};
-        else ext_addr = ad[12:0];
+    // NeXT external DSP SRAM address mapping (HS 11, Previous dsp.c):
+    //   - 24 KB (8K x 24, ram96 = 0): P/X/Y alias across $0000..$1FFF unless
+    //     A15 = 1 on X/Y, which splits Y ($8000..$8FFF) into the low 4K half
+    //     and X ($8000..$8FFF) into the high 4K half.
+    //   - 96 KB (32K x 24, ram96 = 1): P/X/Y span $0000..$7FFF unless A15 = 1
+    //     on X/Y, which splits Y ($8000..$BFFF) into the low 16K half and X
+    //     ($8000..$BFFF) into the high 16K half.
+    function automatic [14:0] ext_addr(input [1:0] spc, input [15:0] ad, input ram96);
+        if (ram96) begin
+            if (spc != 2'd2 && ad[15]) ext_addr = {spc == 2'd0, ad[13:0]};
+            else ext_addr = ad[14:0];
+        end else begin
+            if (spc != 2'd2 && ad[15]) ext_addr = {2'b00, spc == 2'd0, ad[11:0]};
+            else ext_addr = {2'b00, ad[12:0]};
+        end
     endfunction
 
     // full addresses (registered for a delayed issue, cycle count) and the
@@ -658,10 +718,11 @@ module dsp56k_core (
     // ------------------------------------------------------------------
     reg        delay_q;
     reg        q_a1_en, q_a1_we, q_a2_en, q_a2_we, q_aw_en;
+    reg        q_a1_agu, q_aw_agu;
     reg  [1:0] q_a1_sp, q_aw_sp;
-    reg [15:0] q_a1_ad, q_a2_ad, q_aw_ad;
-    reg [23:0] q_a1_wd, q_a2_wd;
     reg  [2:0] q_r1, q_r2, q_rw;
+    reg [23:0] sval_q;
+    reg [15:0] ea1_addr_q, lua_q;
 
     // final count for the delayed modes (clock 1, registered plan)
     reg  [6:0] cyc_base_q;
@@ -673,25 +734,67 @@ module dsp56k_core (
     wire       dx_p = ext_p0_q || (q_a1_en && q_r1 == RG_EXT && q_a1_sp == 2'd2) || (q_aw_en && q_rw == RG_EXT && q_aw_sp == 2'd2);
     assign     cyc_total_dly = cyc_base_q + ext_pen(dx_p, dx_x, dx_y);
 
-    wire       iss_now = e1 && !d1_acc_delay;
-    wire       iss_dly = (state == ST_EXEC) && !e1 && delay_q && cyc == 7'd1;
-    wire       t_iss   = iss_now || iss_dly;
+    wire        iss_now   = e1 && !d1_acc_delay;
+    wire        iss_dly   = (state == ST_EXEC) && !e1 && delay_q && cyc == 7'd1;
+    wire        t_iss     = iss_now || iss_dly;
+    wire [15:0] dly_pp_ad = {10'h3ff, ir_q[5:0]};
     // the plan in effect at the issue clock
-    wire        p_a1_en = iss_now ? a1_en : q_a1_en;
-    wire        p_a1_we = iss_now ? a1_we : q_a1_we;
-    wire  [1:0] p_a1_sp = iss_now ? a1_sp : q_a1_sp;
-    wire [15:0] p_a1_ad = iss_now ? a1_ad_now : q_a1_ad;
-    wire [23:0] p_a1_wd = iss_now ? a1_wd : q_a1_wd;
-    wire  [2:0] p_r1    = iss_now ? r1_now : q_r1;
-    wire        p_a2_en = iss_now ? a2_en : q_a2_en;
-    wire        p_a2_we = iss_now ? a2_we : q_a2_we;
-    wire [15:0] p_a2_ad = iss_now ? a2_ad_now : q_a2_ad;
-    wire [23:0] p_a2_wd = iss_now ? a2_wd : q_a2_wd;
-    wire  [2:0] p_r2    = iss_now ? r2_now : q_r2;
-    wire        p_aw_en = iss_now ? aw_en : q_aw_en;
-    wire  [1:0] p_aw_sp = iss_now ? aw_sp : q_aw_sp;
-    wire [15:0] p_aw_ad = iss_now ? aw_ad : q_aw_ad;
-    wire  [2:0] p_rw    = iss_now ? rw_c1 : q_rw;
+    wire        p_a1_en = iss_now ? a1_en     : q_a1_en;
+    wire        p_a1_we = iss_now ? a1_we     : q_a1_we;
+    wire  [1:0] p_a1_sp = iss_now ? a1_sp     : q_a1_sp;
+    wire [15:0] p_a1_ad = iss_now ? a1_ad_now : (q_a1_agu ? ea1_addr_q : dly_pp_ad);
+    wire  [2:0] p_r1    = iss_now ? r1_now    : q_r1;
+    wire        p_a2_en = iss_now ? a2_en     : q_a2_en;
+    wire        p_a2_we = iss_now ? a2_we     : q_a2_we;
+    wire [15:0] p_a2_ad = iss_now ? a2_ad_now : ea1_addr_q;
+    wire  [2:0] p_r2    = iss_now ? r2_now    : q_r2;
+    wire        p_aw_en = iss_now ? aw_en     : q_aw_en;
+    wire  [1:0] p_aw_sp = iss_now ? aw_sp     : q_aw_sp;
+    wire [15:0] p_aw_ad = iss_now ? aw_ad     : (q_aw_agu ? ea1_addr_q : dly_pp_ad);
+    wire  [2:0] p_rw    = iss_now ? rw_c1     : q_rw;
+
+    wire        wd_ispm = iss_now ? d1_ispm    : dq_ispm;
+    wire  [3:0] wd_pk   = iss_now ? d1_pk      : dq_pk;
+    wire [19:14] wd_ir  = iss_now ? ir1[19:14] : ir_q[19:14];
+    wire [23:0] wd_sval = iss_now ? sval       : sval_q;
+    reg  [23:0] p_a1_wd, p_a2_wd;
+    always @* begin
+        reg [24:0] wt;
+        p_a1_wd = wd_sval;
+        p_a2_wd = a0;
+        wt = 25'd0;
+        if (wd_ispm) begin
+            case (wd_pk)
+                PK_0: p_a1_wd = wd_ir[16] ? lim_b[23:0] : lim_a[23:0];
+                PK_1: begin
+                    wt = wd_ir[14] ? src_xab(wd_ir[17:16], y0, y1, lim_a, lim_b)
+                                   : src_xab(wd_ir[19:18], x0, x1, lim_a, lim_b);
+                    p_a1_wd = wt[23:0];
+                end
+                PK_L: case ({wd_ir[19], wd_ir[17:16]})
+                    3'd0: begin p_a1_wd = a1; p_a2_wd = a0; end
+                    3'd1: begin p_a1_wd = b1; p_a2_wd = b0; end
+                    3'd2: begin p_a1_wd = x1; p_a2_wd = x0; end
+                    3'd3: begin p_a1_wd = y1; p_a2_wd = y0; end
+                    3'd4: begin p_a1_wd = lim_a[23:0];
+                                p_a2_wd = lim_a[24] ? (lim_a[23] ? 24'd0 : 24'hffffff) : a0; end
+                    3'd5: begin p_a1_wd = lim_b[23:0];
+                                p_a2_wd = lim_b[24] ? (lim_b[23] ? 24'd0 : 24'hffffff) : b0; end
+                    3'd6: begin p_a1_wd = lim_a[23:0]; p_a2_wd = lim_b[23:0]; end
+                    default: begin p_a1_wd = lim_b[23:0]; p_a2_wd = lim_a[23:0]; end
+                endcase
+                PK_XYXY: begin
+                    wt = src_xab(wd_ir[19:18], x0, x1, lim_a, lim_b);
+                    p_a1_wd = wt[23:0];
+                    wt = src_xab(wd_ir[17:16], y0, y1, lim_a, lim_b);
+                    p_a2_wd = wt[23:0];
+                end
+                default: p_a1_wd = wd_sval;
+            endcase
+        end else if (iss_now && d1_cls == C_MOVEP_23 && d1_ea_imm) begin
+            p_a1_wd = ew1;
+        end
+    end
 
     reg        t_wr2;                   // clock after the issue (data valid)
     reg  [2:0] r1_q, r2_q;              // region of the issued reads
@@ -723,18 +826,20 @@ module dsp56k_core (
     wire [23:0] rd1 = t_wr2 ? rd1_c : rd1_q;
     wire [23:0] rd2 = t_wr2 ? rd2_c : rd2_q;
 
+    // shared bit-mask decoder for bit-ops on memory (RMW) and registers
+    wire [31:0] bit_mask32 = 32'd1 << ir_q[4:0];
+
     // second-phase write data (read-modify-write, memory to memory)
     reg [23:0] aw_wd;
     always @* begin
-        reg [31:0] v, bm;
+        reg [31:0] v;
         v  = {8'd0, rd1_c};
-        bm = 32'd1 << ir_q[4:0];
         aw_wd = rd1_c;
         if (dq_bwr) begin
             case (dq_bitop)
-                2'd0: v = v & ~bm;
-                2'd1: v = v | bm;
-                default: v = v ^ bm;
+                2'd0: v = v & ~bit_mask32;
+                2'd1: v = v | bit_mask32;
+                default: v = v ^ bit_mask32;
             endcase
             aw_wd = v[23:0];
         end
@@ -744,7 +849,7 @@ module dsp56k_core (
     // before the last clock of the instruction, on P RAM port B
     wire        vec_rd = (state == ST_EXEC) && (e1 || cyc == ncyc - 7'd2) &&
                          int_state == IS_DISABLED && (int_cnt == 3'd4 || int_cnt == 3'd3);
-    wire [15:0] vec_ad = (int_cnt == 3'd4) ? int_fetch : (int_fetch + 16'd1);
+    wire  [8:0] vec_ad = {3'd0, int_vec, int_cnt != 3'd4};
     // (P-space data writes belong to instructions of 6 or more cycles and never
     // coincide with this read, so no write forwarding is needed)
     wire [23:0] vec_word = pint_q_b;
@@ -762,9 +867,6 @@ module dsp56k_core (
         .clk(clk), .pre_en(e1), .op(ir1[7:0]),
         .a(acc_a), .b(acc_b), .x0(x0), .x1(x1), .y0(y0), .y1(y1),
         .sr(sr_l), .wr_d(alu_wr), .dst_b(alu_dst_b), .res(alu_res), .sr_out(alu_sr));
-
-    reg [23:0] sval_q;
-    reg [15:0] ea1_addr_q, lua_q;
 
     // ------------------------------------------------------------------
     // helpers for the last clock
@@ -863,9 +965,6 @@ module dsp56k_core (
     // ------------------------------------------------------------------
     reg [23:0] n_x0, n_x1, n_y0, n_y1, n_a0, n_a1, n_b0, n_b1;
     reg  [7:0] n_a2, n_b2;
-    reg [15:0] n_rr [0:7];
-    reg [15:0] n_nn [0:7];
-    reg [15:0] n_mm [0:7];
     reg [15:0] n_sr;
     reg  [7:0] n_omr;
     reg  [5:0] n_sp;
@@ -875,7 +974,8 @@ module dsp56k_core (
     reg        n_loop_rep, n_pc_on_rep;
     reg  [1:0] n_int_state;
     reg  [2:0] n_int_cnt;
-    reg [15:0] n_int_fetch, n_int_save_pc;
+    reg  [4:0] n_int_vec;
+    reg [15:0] n_int_save_pc;
     reg  [1:0] n_int_ipl;
     reg  [5:0] n_agu_reg;
     reg [15:0] n_agu_val;
@@ -892,8 +992,9 @@ module dsp56k_core (
     wire [15:0] pc_p1 = pc + 16'd1;
     wire [15:0] pc_p2 = pc + 16'd2;
     wire [15:0] pc_p3 = pc + 16'd3;
-    wire [16:0] if_p1 = {1'b0, int_fetch} + 17'd1;
-    wire [16:0] if_p2 = {1'b0, int_fetch} + 17'd2;
+    wire [15:0] if_p0 = {10'd0, int_vec, 1'b0};
+    wire [15:0] if_p1 = {10'd0, int_vec, 1'b1};
+    wire [15:0] if_p2 = {9'd0, {1'b0, int_vec} + 6'd1, 1'b0};
     wire [15:0] isp_p1 = int_save_pc + 16'd1;
     wire  [6:0] sp_push_sp = sp_push(sp);
     wire [31:0] sval_q32 = {8'd0, sval_q};
@@ -911,14 +1012,12 @@ module dsp56k_core (
     integer i;
     always @* begin
         reg        w_en, w_agu;          // the dsp_write_reg port
-        reg  [5:0] w_num;
-        reg [23:0] w_val;
         reg  [1:0] npop;                 // pops before the register write
         reg        push_j, push_do;      // pushes after the register write
         reg        jt;                   // jump taken (cur_inst_len = 0, pc = jtgt)
         reg [15:0] jtgt, len, hd, seq_pc, seq_pc1;
         reg [23:0] lc_i;
-        reg        rep_dec, lc_eq1, do_hit, do_back, eq_f1, eq_f2;
+        reg        rep_dec, lc_eq1, do_hit, eq_f1, eq_f2;
         reg  [6:0] t7;
         reg        bitv, skip, found, stay;
         reg [31:0] bv, bm, rdv;
@@ -932,10 +1031,10 @@ module dsp56k_core (
 
         n_x0 = x0; n_x1 = x1; n_y0 = y0; n_y1 = y1;
         n_a0 = a0; n_a1 = a1; n_a2 = a2; n_b0 = b0; n_b1 = b1; n_b2 = b2;
-        for (i = 0; i < 8; i = i + 1) begin n_rr[i] = rr[i]; n_nn[i] = nn[i]; n_mm[i] = mm[i]; end
+        el_rr_we = 1'b0; el_nn_we = 1'b0; el_mm_we = 1'b0;
         n_sr = sr_l; n_omr = omr; n_sp = sp; n_la = la; n_lc = lc; n_lcsave = lcsave;
         n_loop_rep = loop_rep; n_pc_on_rep = pc_on_rep;
-        n_int_state = int_state; n_int_cnt = int_cnt; n_int_fetch = int_fetch;
+        n_int_state = int_state; n_int_cnt = int_cnt; n_int_vec = int_vec;
         n_int_save_pc = int_save_pc; n_int_ipl = int_ipl;
         n_st_trace = st_trace; n_st_swi = st_swi; n_st_illegal = st_illegal; n_st_stkerr = st_stkerr;
         n_hc_ack = 1'b0; n_wait = 1'b0; n_stop = 1'b0; n_irqb_take = 1'b0;
@@ -955,7 +1054,7 @@ module dsp56k_core (
         len = (dq_ea_m6 || dq_do) ? 16'd2 : 16'd1;
         n_pc = pc; n_pc1 = pc_p1;
         seq_pc = pc; seq_pc1 = pc_p1; lc_i = lc; rep_dec = 1'b0; lc_eq1 = 1'b0;
-        do_hit = 1'b0; do_back = 1'b0; eq_f1 = 1'b0; eq_f2 = 1'b0;
+        do_hit = 1'b0; eq_f1 = 1'b0; eq_f2 = 1'b0;
 
         // ================= instruction (Hatari handler) =================
         if (dq_ispm) begin
@@ -1065,9 +1164,8 @@ module dsp56k_core (
                     endcase
                     s56 = {{8{v24[23]}}, v24, 24'd0};
                     d56 = ir_q[3] ? acc_b : acc_a;
-                    r56 = {d56[54:0], 1'b0};
-                    if (d56[55] ^ v24[23]) r56 = r56 + s56;
-                    else                   r56 = r56 - s56;
+                    // Single 56-bit add/sub (Quartus AUTO_RESOURCE_SHARING is off by default)
+                    r56 = {d56[54:0], 1'b0} + ((d56[55] ^ v24[23]) ? s56 : ~s56) + {55'd0, ~(d56[55] ^ v24[23])};
                     r56[0] = r56[0] | n_sr[0];
                     if (ir_q[3]) begin n_b2 = r56[55:48]; n_b1 = r56[47:24]; n_b0 = r56[23:0]; end
                     else         begin n_a2 = r56[55:48]; n_a1 = r56[47:24]; n_a0 = r56[23:0]; end
@@ -1084,11 +1182,11 @@ module dsp56k_core (
                         hd[0] = d56[55];
                         hd[1] = d56[55] ^ d56[54];
                         hd[6] = d56[55] ^ d56[54];
-                        n_rr[ir_q[10:8]] = rr[ir_q[10:8]] - 16'd1;
+                        el_rr_we = 1'b1;
                     end else if (n_sr[5]) begin
                         r56 = {d56[55], d56[55:1]};
                         hd[0] = d56[0];
-                        n_rr[ir_q[10:8]] = rr[ir_q[10:8]] + 16'd1;
+                        el_rr_we = 1'b1;
                     end
                     if (ir_q[3]) begin n_b2 = r56[55:48]; n_b1 = r56[47:24]; n_b0 = r56[23:0]; end
                     else         begin n_a2 = r56[55:48]; n_a1 = r56[47:24]; n_a0 = r56[23:0]; end
@@ -1114,7 +1212,7 @@ module dsp56k_core (
                         else            begin n_b2 = d56[55:48]; n_b1 = d56[47:24]; n_b0 = d56[23:0]; end
                         if (ir_q[16]) begin
                             w_en = 1'b1; w_agu = 1'b1;
-                            w_num = {3'b010, ir_q[2:0]}; w_val = {8'd0, rr[ir_q[10:8]]};
+                            w_num = {3'b010, ir_q[2:0]}; w_val = {8'd0, rr_p1};
                         end
                     end
                 end
@@ -1159,11 +1257,10 @@ module dsp56k_core (
                 end
                 C_BCHG_REG, C_BCLR_REG, C_BSET_REG, C_BTST_REG: begin
                     bv = sval_q32;
-                    bm = 32'd1 << ir_q[4:0];
                     case (dq_bitop)
-                        2'd0: bv = bv & ~bm;
-                        2'd1: bv = bv | bm;
-                        default: bv = bv ^ bm;
+                        2'd0: bv = bv & ~bit_mask32;
+                        2'd1: bv = bv | bit_mask32;
+                        default: bv = bv ^ bit_mask32;
                     endcase
                     if (dq_bitop != 2'd3) begin w_en = 1'b1; w_num = ir_q[13:8]; w_val = bv[23:0]; end
                 end
@@ -1224,6 +1321,8 @@ module dsp56k_core (
                 n_la = stk_qh[31:16]; n_lc = {8'd0, stk_ql[31:16]};
             end
         end
+        el_rr_wa = w_en ? w_num[2:0] : ir_q[10:8];
+        el_rr_wd = w_en ? w_val[15:0] : (rr_p1 + {{15{!sr[5]}}, 1'b1});
         // dsp_write_reg
         if (w_en) begin
             case (w_num)
@@ -1233,16 +1332,16 @@ module dsp56k_core (
                 RG_A0: n_a0 = w_val;  RG_B0: n_b0 = w_val;  RG_A1: n_a1 = w_val;  RG_B1: n_b1 = w_val;
                 RG_A2: n_a2 = w_val[7:0];  RG_B2: n_b2 = w_val[7:0];
                 6'h10, 6'h11, 6'h12, 6'h13, 6'h14, 6'h15, 6'h16, 6'h17: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_rr[w_num[2:0]]; end
-                    n_rr[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = rr_p2; end
+                    el_rr_we = 1'b1;
                 end
                 6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_nn[w_num[2:0]]; end
-                    n_nn[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = nn_p1; end
+                    el_nn_we = 1'b1;
                 end
                 6'h20, 6'h21, 6'h22, 6'h23, 6'h24, 6'h25, 6'h26, 6'h27: begin
-                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = n_mm[w_num[2:0]]; end
-                    n_mm[w_num[2:0]] = w_val[15:0];
+                    if (w_agu) begin n_agu_reg = w_num; n_agu_val = mm_p1; end
+                    el_mm_we = 1'b1;
                 end
                 RG_LCSAVE: n_lcsave = 24'd0;
                 RG_OMR: n_omr = w_val[7:0] & 8'hc7;
@@ -1327,7 +1426,6 @@ module dsp56k_core (
         rdv = stk_rd(ki, wa_h, wa_l, wa_i, wa_hv, wa_lv, wb_h, wb_i, wb_hv, wb_lv,
                      stk_qh[47:32], stk_ql[47:32]);
         do_hit = n_sr[15] && ({1'b0, seq_pc} == {1'b0, n_la} + 17'd1);
-        do_back = 1'b0;
         if (do_hit) begin
             if (lc_eq1) begin
                 t7 = sp_pop(n_sp); n_sp = t7[5:0]; if (t7[6]) n_st_stkerr = 1'b1;
@@ -1340,11 +1438,10 @@ module dsp56k_core (
             end else begin
                 n_lc = {8'd0, n_lc[15:0] - 16'd1};
                 n_pc = rdv[31:16]; n_pc1 = rdv[31:16] + 16'd1;
-                do_back = 1'b1;
             end
         end
-        eq_f1 = do_back ? ({1'b0, rdv[31:16]} == if_p1) : ({1'b0, seq_pc} == if_p1);
-        eq_f2 = do_back ? ({1'b0, rdv[31:16]} == if_p2) : ({1'b0, seq_pc} == if_p2);
+        eq_f1 = (n_pc == if_p1);
+        eq_f2 = (n_pc == if_p2);
 
         // ================= dsp_postexecute_interrupts =================
         if (!n_loop_rep) begin
@@ -1354,7 +1451,7 @@ module dsp56k_core (
                     3'd5: n_int_cnt = 3'd4;
                     3'd4: begin
                         n_int_save_pc = n_pc;
-                        n_pc = int_fetch; n_pc1 = if_p1[15:0];
+                        n_pc = if_p0; n_pc1 = if_p1;
                         if (is_long_insn(vec_word)) begin
                             n_int_state = IS_LONG;
                             t7 = sp_push(n_sp); n_sp = t7[5:0]; if (t7[6]) n_st_stkerr = 1'b1;
@@ -1386,7 +1483,6 @@ module dsp56k_core (
                     3'd1: n_int_cnt = 3'd0;
                     default: begin
                         n_int_save_pc = 16'hffff;
-                        n_int_fetch = 16'hffff;
                         n_int_state = IS_NONE;
                         skip = 1'b0;
                     end
@@ -1444,7 +1540,7 @@ module dsp56k_core (
                     n_int_ipl = ipl;
                     n_int_cnt = 3'd5;
                     n_int_state = IS_DISABLED;
-                    n_int_fetch = {10'd0, vec, 1'b0};
+                    n_int_vec = vec;
                 end
             end
         end
@@ -1460,62 +1556,74 @@ module dsp56k_core (
     wire        do2 = t_iss && p_a2_en;
     wire        dow = t_wr2 && aw_en_q;
 
-    always @* begin
-        pint_we_a = 1'b0; pint_addr_a = 9'd0; pint_d_a = 24'd0;
-        pint_we_b = 1'b0; pint_addr_b = 9'd0; pint_d_b = 24'd0;
-        ext_we_a = 1'b0; ext_addr_a = 13'd0; ext_d_a = 24'd0;
-        ext_we_b = 1'b0; ext_addr_b = 13'd0; ext_d_b = 24'd0;
-        xint_we = 1'b0; xint_addr = 8'd0; xint_d = 24'd0;
-        yint_we = 1'b0; yint_addr = 8'd0; yint_d = 24'd0;
-        xrom_en = 1'b0; xrom_addr = 8'd0; yrom_en = 1'b0; yrom_addr = 8'd0;
-        perx_rd = 1'b0; perx_wr = 1'b0; perx_addr = 6'd0; perx_wdata = 24'd0;
-        pery_rd = 1'b0; pery_wr = 1'b0; pery_addr = 6'd0; pery_wdata = 24'd0;
+    wire [15:0] ad_xp = dow ? aw_ad_q : p_a1_ad;
+    wire  [1:0] sp_xp = dow ? aw_sp_q : p_a1_sp;
+    wire [15:0] ad_y  = dow ? aw_ad_q : do2 ? p_a2_ad : p_a1_ad;
+    wire [23:0] wd_xp = dow ? aw_wd   : p_a1_wd;
+    wire [23:0] wd_y  = dow ? aw_wd   : do2 ? p_a2_wd : p_a1_wd;
 
-        if (fetch_now) begin
-            pint_addr_a = fetch_pc[8:0];
-            ext_addr_a  = fetch_pc[12:0];
-            pint_addr_b = fetch_pc1[8:0];
-            ext_addr_b  = fetch_pc1[12:0];
-        end else begin
-            if (vec_rd) pint_addr_b = vec_ad[8:0];
+    always @* begin
+        pint_we_a   = 1'b0;
+        pint_addr_a = fetch_now ? fetch_pc[8:0] : ad_xp[8:0];
+        pint_d_a    = wd_xp;
+        pint_we_b   = boot_we;
+        pint_addr_b = boot_we ? boot_addr : fetch_now ? fetch_pc1[8:0] : vec_ad[8:0];
+        pint_d_b    = boot_data;
+        ext_we_a    = 1'b0;
+        ext_addr_a  = fetch_now ? (dsp_ram96 ? fetch_pc[14:0]  : {2'b00, fetch_pc[12:0]})  : ext_addr(sp_xp, ad_xp, dsp_ram96);
+        ext_d_a     = wd_xp;
+        ext_we_b    = 1'b0;
+        ext_addr_b  = fetch_now ? (dsp_ram96 ? fetch_pc1[14:0] : {2'b00, fetch_pc1[12:0]}) : ext_addr(2'd1, ad_y, dsp_ram96);
+        ext_d_b     = wd_y;
+        xint_we     = 1'b0;
+        xint_addr   = ad_xp[7:0];
+        xint_d      = wd_xp;
+        yint_we     = 1'b0;
+        yint_addr   = ad_y[7:0];
+        yint_d      = wd_y;
+        xrom_en     = 1'b0;
+        xrom_addr   = p_a1_ad[7:0];
+        yrom_en     = 1'b0;
+        yrom_addr   = ad_y[7:0];
+        perx_rd     = 1'b0;
+        perx_wr     = 1'b0;
+        perx_addr   = ad_xp[5:0];
+        perx_wdata  = wd_xp;
+        pery_rd     = 1'b0;
+        pery_wr     = 1'b0;
+        pery_addr   = ad_y[5:0];
+        pery_wdata  = wd_y;
+
+        if (!fetch_now) begin
             if (do1) begin
                 case (p_r1)
-                    RG_INT: if (p_a1_sp == 2'd1) begin yint_addr = p_a1_ad[7:0]; yint_we = p_a1_we; yint_d = p_a1_wd; end
-                            else begin xint_addr = p_a1_ad[7:0]; xint_we = p_a1_we; xint_d = p_a1_wd; end
-                    RG_ROM: if (p_a1_sp == 2'd1) begin yrom_en = 1'b1; yrom_addr = p_a1_ad[7:0]; end
-                            else begin xrom_en = 1'b1; xrom_addr = p_a1_ad[7:0]; end
-                    RG_PER: if (p_a1_sp == 2'd1) begin pery_addr = p_a1_ad[5:0]; pery_rd = !p_a1_we; pery_wr = p_a1_we; pery_wdata = p_a1_wd; end
-                            else begin perx_addr = p_a1_ad[5:0]; perx_rd = !p_a1_we; perx_wr = p_a1_we; perx_wdata = p_a1_wd; end
-                    RG_PINT: begin pint_addr_a = p_a1_ad[8:0]; pint_we_a = p_a1_we; pint_d_a = p_a1_wd; end
-                    RG_EXT: if (p_a1_sp == 2'd1) begin ext_addr_b = ext_addr(2'd1, p_a1_ad); ext_we_b = p_a1_we; ext_d_b = p_a1_wd; end
-                            else begin ext_addr_a = ext_addr(p_a1_sp, p_a1_ad); ext_we_a = p_a1_we; ext_d_a = p_a1_wd; end
+                    RG_INT:  if (p_a1_sp == 2'd1) yint_we = p_a1_we; else xint_we = p_a1_we;
+                    RG_ROM:  if (p_a1_sp == 2'd1) yrom_en = 1'b1;    else xrom_en = 1'b1;
+                    RG_PER:  if (p_a1_sp == 2'd1) begin pery_rd = !p_a1_we; pery_wr = p_a1_we; end
+                             else                 begin perx_rd = !p_a1_we; perx_wr = p_a1_we; end
+                    RG_PINT: pint_we_a = p_a1_we;
+                    RG_EXT:  if (p_a1_sp == 2'd1) ext_we_b = p_a1_we; else ext_we_a = p_a1_we;
                     default: ;
                 endcase
             end
             if (do2) begin
                 case (p_r2)
-                    RG_INT: begin yint_addr = p_a2_ad[7:0]; yint_we = p_a2_we; yint_d = p_a2_wd; end
-                    RG_ROM: begin yrom_en = 1'b1; yrom_addr = p_a2_ad[7:0]; end
-                    RG_PER: begin pery_addr = p_a2_ad[5:0]; pery_rd = !p_a2_we; pery_wr = p_a2_we; pery_wdata = p_a2_wd; end
-                    RG_EXT: begin ext_addr_b = ext_addr(2'd1, p_a2_ad); ext_we_b = p_a2_we; ext_d_b = p_a2_wd; end
+                    RG_INT: yint_we = p_a2_we;
+                    RG_ROM: yrom_en = 1'b1;
+                    RG_PER: begin pery_rd = !p_a2_we; pery_wr = p_a2_we; end
+                    RG_EXT: ext_we_b = p_a2_we;
                     default: ;
                 endcase
             end
             if (dow) begin
                 case (rw_q)
-                    RG_INT: if (aw_sp_q == 2'd1) begin yint_addr = aw_ad_q[7:0]; yint_we = 1'b1; yint_d = aw_wd; end
-                            else begin xint_addr = aw_ad_q[7:0]; xint_we = 1'b1; xint_d = aw_wd; end
-                    RG_PER: if (aw_sp_q == 2'd1) begin pery_addr = aw_ad_q[5:0]; pery_wr = 1'b1; pery_wdata = aw_wd; end
-                            else begin perx_addr = aw_ad_q[5:0]; perx_wr = 1'b1; perx_wdata = aw_wd; end
-                    RG_PINT: begin pint_addr_a = aw_ad_q[8:0]; pint_we_a = 1'b1; pint_d_a = aw_wd; end
-                    RG_EXT: if (aw_sp_q == 2'd1) begin ext_addr_b = ext_addr(2'd1, aw_ad_q); ext_we_b = 1'b1; ext_d_b = aw_wd; end
-                            else begin ext_addr_a = ext_addr(aw_sp_q, aw_ad_q); ext_we_a = 1'b1; ext_d_a = aw_wd; end
+                    RG_INT:  if (aw_sp_q == 2'd1) yint_we = 1'b1; else xint_we = 1'b1;
+                    RG_PER:  if (aw_sp_q == 2'd1) pery_wr = 1'b1; else perx_wr = 1'b1;
+                    RG_PINT: pint_we_a = 1'b1;
+                    RG_EXT:  if (aw_sp_q == 2'd1) ext_we_b = 1'b1; else ext_we_a = 1'b1;
                     default: ;
                 endcase
             end
-        end
-        if (boot_we) begin
-            pint_we_b = 1'b1; pint_addr_b = boot_addr; pint_d_b = boot_data;
         end
     end
 
@@ -1538,14 +1646,19 @@ module dsp56k_core (
         if (rst) begin
             x0 <= 24'd0; x1 <= 24'd0; y0 <= 24'd0; y1 <= 24'd0;
             a0 <= 24'd0; a1 <= 24'd0; a2 <= 8'd0; b0 <= 24'd0; b1 <= 24'd0; b2 <= 8'd0;
-            for (i = 0; i < 8; i = i + 1) begin rr[i] <= 16'd0; nn[i] <= 16'd0; mm[i] <= 16'hffff; end
 `ifdef VERILATOR
+            for (i = 0; i < 8; i = i + 1) begin rr[i] <= 16'd0; nn[i] <= 16'd0; mm[i] <= 16'hffff; end
             for (i = 0; i < 16; i = i + 1) begin stk_h[i] <= 16'd0; stk_l[i] <= 16'd0; end
 `endif
+            dq_cls <= 7'd0; dq_pk <= 4'd0; dq_ispm <= 1'b0; dq_alu_und <= 1'b0;
+            dq_ea_m6 <= 1'b0; dq_ea_imm <= 1'b0; dq_bitrg <= 1'b0; dq_jbrg <= 1'b0;
+            dq_jb <= 1'b0; dq_bwr <= 1'b0; dq_do <= 1'b0; dq_jb_set <= 1'b0; dq_jb_sub <= 1'b0;
+            dq_bitop <= 2'd0;
+            ea2_pend <= 1'b0; ea2_rn_q <= 3'd0; ea2_mode_q <= 3'd4;
             sr <= 16'd0; omr <= 8'h02; sp <= 6'd0; la <= 16'd0; lc <= 24'd0; lcsave <= 24'd0;
             pc <= 16'd0;
             loop_rep <= 1'b0; pc_on_rep <= 1'b0;
-            int_state <= IS_NONE; int_cnt <= 3'd0; int_fetch <= 16'hffff; int_save_pc <= 16'hffff;
+            int_state <= IS_NONE; int_cnt <= 3'd0; int_vec <= 5'd0; int_save_pc <= 16'hffff;
             int_ipl <= 2'd0;
             agu_reg <= 6'd0; agu_val <= 16'd0;
             st_trace <= 1'b0; st_swi <= 1'b0; st_illegal <= 1'b0; st_stkerr <= 1'b0;
@@ -1561,7 +1674,9 @@ module dsp56k_core (
                             omr <= {6'd0, start_mode};
                             pc  <= (start_mode == 2'd2) ? 16'he000 : 16'd0;
                         end else begin
+`ifdef VERILATOR
                             rr[0] <= {6'd0, boot_pos};
+`endif
                             omr <= 8'h02;
                         end
                     end
@@ -1584,6 +1699,23 @@ module dsp56k_core (
                         if (sr[13]) st_trace <= 1'b1;
                         ir_q <= ir1;
                         ew_q <= ew1;
+                        dq_cls     <= d1_cls;
+                        dq_pk      <= d1_pk;
+                        dq_ispm    <= d1_ispm;
+                        dq_alu_und <= d1_alu_und;
+                        dq_ea_m6   <= d1_ea_m6;
+                        dq_ea_imm  <= d1_ea_imm;
+                        dq_bitrg   <= d1_bitrg;
+                        dq_jbrg    <= d1_jbrg;
+                        dq_jb      <= d1_jb;
+                        dq_bwr     <= d1_bwr;
+                        dq_do      <= d1_do;
+                        dq_jb_set  <= d1_jb_set;
+                        dq_jb_sub  <= d1_jb_sub;
+                        dq_bitop   <= d1_bitop;
+                        ea2_pend   <= d1_ea2_used && (d1_ea2_mode != 3'd4);
+                        ea2_rn_q   <= d1_ea2_rn;
+                        ea2_mode_q <= d1_ea2_mode;
                         ncyc <= cyc_total;
                         cyc_base_q <= cyc_base;
                         ext_p0_q <= ext_p0;
@@ -1592,13 +1724,14 @@ module dsp56k_core (
                         lua_q <= agu1_newr;      // Hatari LUA srcnew
                         lhit_q <= lhit;
                         sval_q <= sval;
+`ifdef VERILATOR
                         if (agu1_commit) rr[d1_ea1_rn] <= agu1_newr;
-                        if (agu2_commit) rr[d1_ea2_rn] <= agu2_newr;
+`endif
                         if (!d1_ispm && d1_cls == C_OPCODE8H_0 && ir1 == 24'h000084) per_soft_reset <= 1'b1;
                         // access plan for a delayed issue
-                        q_a1_en <= a1_en; q_a1_we <= a1_we; q_a1_sp <= a1_sp; q_a1_ad <= a1_ad; q_a1_wd <= a1_wd;
-                        q_a2_en <= a2_en; q_a2_we <= a2_we; q_a2_ad <= a2_ad; q_a2_wd <= a2_wd;
-                        q_aw_en <= aw_en; q_aw_sp <= aw_sp; q_aw_ad <= aw_ad;
+                        q_a1_en <= a1_en; q_a1_we <= a1_we; q_a1_sp <= a1_sp; q_a1_agu <= a1_agu;
+                        q_a2_en <= a2_en; q_a2_we <= a2_we;
+                        q_aw_en <= aw_en; q_aw_sp <= aw_sp; q_aw_agu <= aw_agu;
                         q_r1 <= r1_c; q_r2 <= r2_c; q_rw <= rw_c1;
                     end
                     if (iss_dly) ncyc <= cyc_total_dly;
@@ -1616,12 +1749,20 @@ module dsp56k_core (
                         rd2_q <= rd2_c;
                         aw_en_q <= 1'b0;
                     end
+                    if (ea2_do) begin
+                        ea2_pend <= 1'b0;
+`ifdef VERILATOR
+                        if (upd1[16]) rr[ea2_rn_q] <= upd1[15:0];
+`endif
+                    end
                     if (el) begin
                         retire <= 1'b1;
                         x0 <= n_x0; x1 <= n_x1; y0 <= n_y0; y1 <= n_y1;
                         a0 <= n_a0; a1 <= n_a1; a2 <= n_a2; b0 <= n_b0; b1 <= n_b1; b2 <= n_b2;
-                        for (i = 0; i < 8; i = i + 1) begin rr[i] <= n_rr[i]; nn[i] <= n_nn[i]; mm[i] <= n_mm[i]; end
 `ifdef VERILATOR
+                        if (el_rr_we) rr[el_rr_wa] <= el_rr_wd;
+                        if (el_nn_we) nn[w_num[2:0]] <= w_val[15:0];
+                        if (el_mm_we) mm[w_num[2:0]] <= w_val[15:0];
                         if (wa_h) stk_h[wa_i] <= wa_hv;
                         if (wa_l) stk_l[wa_i] <= wa_lv;
                         if (wb_h) begin stk_h[wb_i] <= wb_hv; stk_l[wb_i] <= wb_lv; end
@@ -1630,7 +1771,7 @@ module dsp56k_core (
                         sr <= n_sr; omr <= n_omr; sp <= n_sp; la <= n_la; lc <= n_lc; lcsave <= n_lcsave;
                         pc <= n_pc;
                         loop_rep <= n_loop_rep; pc_on_rep <= n_pc_on_rep;
-                        int_state <= n_int_state; int_cnt <= n_int_cnt; int_fetch <= n_int_fetch;
+                        int_state <= n_int_state; int_cnt <= n_int_cnt; int_vec <= n_int_vec;
                         int_save_pc <= n_int_save_pc; int_ipl <= n_int_ipl;
                         agu_reg <= n_agu_reg; agu_val <= n_agu_val;
                         st_trace <= n_st_trace; st_swi <= n_st_swi; st_illegal <= n_st_illegal;
@@ -1649,14 +1790,20 @@ module dsp56k_core (
         end
     end
 `ifdef VERILATOR
-    // u_stk must read exactly what the register stack (shadow) holds
+    // u_stk and u_rr/u_nn/u_mm must match their shadow arrays on every clock
     always @(posedge clk) begin
         if (!rst) begin
             if (stk_qh[15:0]  != stk_h[sp[3:0]]    || stk_ql[15:0]  != stk_l[sp[3:0]] ||
                 stk_qh[31:16] != stk_h[sp_m1]      || stk_ql[31:16] != stk_l[sp_m1] ||
-                (el && (stk_qh[47:32] != stk_h[stk_ki] || stk_ql[47:32] != stk_l[stk_ki] ||
+                (el && (stk_qh[47:32] != stk_h[stk_ki] || stk_ql[47] != stk_l[stk_ki][15] ||
                         stk_qh[63:48] != stk_h[stk_ki - 4'd1] || stk_ql[63:48] != stk_l[stk_ki - 4'd1]))) begin
                 $display("dsp56k_core: u_stk differs from the stack shadow (sp %0d ki %0d)", sp, stk_ki);
+                $fatal(1);
+            end
+            if (rr_p0 != rr[agu_rn] || rr_p1 != rr[r_ra1] || rr_p2 != rr[rnm_ra2] ||
+                nn_p0 != nn[agu_rn] || nn_p1 != nn[rnm_ra2] ||
+                mm_p0 != mm[agu_rn] || mm_p1 != mm[rnm_ra2]) begin
+                $display("dsp56k_core: u_rr/u_nn/u_mm differs from shadow!");
                 $fatal(1);
             end
         end

@@ -69,8 +69,8 @@ module next_ap68040
 	parameter        FPU_PIPE     = 0,             // AP68040 area options
 	parameter        LOOP_PRED    = 0,
 	parameter        EARLY_RES    = 0,
-	parameter        DC1_ATC      = 1,             // AP68040 timing options (66 MHz clk_cpu): DC1's own
-	parameter        SKID         = 1,             //   ATC port and tag compare, AG's skid register
+	parameter        DC1_ATC      = 0,             // AP68040 timing options (off at 52 MHz to save ALMs;
+	parameter        SKID         = 0,             //   turn on only if pushing clk_cpu >= 60 MHz)
 	parameter        SNOOP        = 2,             // 1: snoop DMA writes after the fact; 2: flush lines before DMA
 	parameter        CPU2X        = 1,             // the core on clk_cpu = 2 x clk, its bus on every other edge
 	parameter [7:0]  NOCACHE_PAGE = 8'h02,         // physical [31:24] read with TCI
@@ -242,7 +242,10 @@ reg   [2:0] xfc;
 reg   [1:0] beat;              // line beats done
 reg         xlast;             // the beat whose TA is out ends the transfer
 reg         xpost;             // xa is in [POST_LO, POST_HI)
-reg [127:0] lq;                // C_LB: the kept line
+// During a kept-line burst, beat 0 is returned directly on the miss clock and
+// beat 1 (xa[3:2]+1) is driven onto d_i as C_REQ enters C_LB, so lq only needs
+// to shift out the remaining two longwords {xa[3:2]+2, xa[3:2]+3} (64 bits).
+reg  [63:0] lq;                // C_LB: remaining two beats of the kept line
 reg         wb_cap;            // C_WB: the TA out this clock takes beat `beat` off D
 wire        sb_room_next;
 
@@ -318,7 +321,7 @@ always @(posedge pclk) if (bclk_en) begin
 		beat   <= 2'd0;
 		xlast  <= 1'b0;
 		xpost  <= 1'b0;
-		lq     <= 128'd0;
+		lq     <= 64'd0;
 		wb_cap <= 1'b0;
 		fill_stb  <= 1'b0;
 		fill_line <= 0;
@@ -395,7 +398,7 @@ always @(posedge pclk) if (bclk_en) begin
 				// this line's: the kept line gives the next beat now and
 				// the rest on the following clocks
 				if (!sb_pending && lb_ok) begin
-					lq    <= lb_data;
+					lq    <= {line_lw(lb_data, xa[3:2] + 2'd2), line_lw(lb_data, xa[3:2] + 2'd3)};
 					ta_n  <= 1'b0;
 					d_i   <= line_lw(lb_data, lw);
 					beat  <= beat + 2'd1;
@@ -406,7 +409,8 @@ always @(posedge pclk) if (bclk_en) begin
 				else cst <= C_REQ;            // not kept: beat by beat
 			C_LB: begin
 				ta_n  <= 1'b0;
-				d_i   <= line_lw(lq, lw);
+				d_i   <= lq[63:32];
+				lq    <= {lq[31:0], 32'd0};
 				beat  <= beat + 2'd1;
 				xlast <= (beat == 2'd3);
 				if (beat == 2'd3) cst <= C_TA;

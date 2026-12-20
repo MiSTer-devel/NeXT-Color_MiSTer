@@ -79,23 +79,25 @@ module dsp56k_agu_upd (
     // Hatari works on {1,R} (17 bits); everything here is 65536 lower, which
     // changes no comparison and no low 16 bits, and keeps the operands within
     // 18-bit signed: t in [-32768, 98302], hib in [0, 98302]
+    // Single 18-bit address-update adder shared between linear/modulo (r + md)
+    // and bit-reversed (M == 0: rev16(r) + rev16(lsb), DSP56000UM 5.3.2.4)
+    // addressing modes.  Because valid modulo masks satisfy M + 1 = 2^k and
+    // lob = r & ~bufmask clears the low k bits, the upper buffer bound is
+    // simply (lob | m), and out-of-bounds wrap (+/- (M + 1)) reduces to a
+    // single 16-bit conditional add/subtract (wrap16).
+    wire        is_brev = (m == 16'h0000);
     wire [15:0] lob     = r & ~bufmask;
 
-    wire signed [17:0] s_rr  = {2'b00, r};
-    wire signed [17:0] s_md  = {{2{md[15]}}, md};
+    wire signed [17:0] add_a = {2'b00, is_brev ? rev16(r)   : r};
+    wire signed [17:0] add_b = is_brev ? {2'b00, rev16(lsb)} : {{2{md[15]}}, md};
     wire signed [17:0] s_m   = {2'b00, m};
-    wire signed [17:0] s_nm  = ~s_m;                  // -(M+1)
     wire signed [17:0] s_lob = {2'b00, lob};
+    wire signed [18:0] hib19 = {3'b000, lob | m};
 
-    wire signed [18:0] t19, rv19, hib19, ca19, tm19, tp19, chi19, clo19;
-    dsp56k_addsub18 a_t   (.a(s_rr), .b(s_md), .sub(1'b0), .s(t19));
-    dsp56k_addsub18 a_rv  (.a({2'b00, rev16(r)}), .b({2'b00, rev16(lsb)}), .sub(1'b0), .s(rv19));
-    dsp56k_addsub18 a_hib (.a(s_lob), .b(s_m), .sub(1'b0), .s(hib19));
+    wire signed [18:0] t19, ca19, chi19, clo19;
+    dsp56k_addsub18 a_t   (.a(add_a), .b(add_b), .sub(1'b0), .s(t19));
     dsp56k_addsub18 a_ca  (.a({2'b00, absm}), .b(s_m), .sub(1'b1), .s(ca19));
-    // tm / tp / chi / clo take t (two blocks deep)
-    wire signed [17:0] s_t   = t19[17:0];
-    dsp56k_addsub18 a_tm  (.a(s_t), .b(s_nm), .sub(1'b0), .s(tm19));
-    dsp56k_addsub18 a_tp  (.a(s_t), .b(s_nm), .sub(1'b1), .s(tp19));
+    wire signed [17:0] s_t = t19[17:0];
     dsp56k_addsub18 a_chi (.a(hib19[17:0]), .b(s_t), .sub(1'b1), .s(chi19));
     dsp56k_addsub18 a_clo (.a(s_t), .b(s_lob), .sub(1'b1), .s(clo19));
 
@@ -103,19 +105,19 @@ module dsp56k_agu_upd (
     wire        too_far = !ca19[18] && (ca19[17:1] != 17'd0);
     wire        t_hi    = chi19[18];
     wire        t_lo    = clo19[18];
+    wire [15:0] wrap16  = t19[15:0] + (t_hi ? ~m : m) + {15'd0, ~t_hi};
 
     reg  [16:0] uo;
     always @* begin
         if (m == 16'hffff)
             uo = {1'b1, t19[15:0]};
-        else if (m == 16'h0000)
-            uo = {1'b1, rev16(rv19[15:0])};
+        else if (is_brev)
+            uo = {1'b1, rev16(t19[15:0])};
         else if (m[15] == 1'b0) begin
             if ((absm & bufmask) != 16'd0) begin
-                if (too_far)   uo = {1'b1, r};
-                else if (t_hi) uo = {1'b1, tm19[15:0]};
-                else if (t_lo) uo = {1'b1, tp19[15:0]};
-                else           uo = {1'b1, t19[15:0]};
+                if (too_far)          uo = {1'b1, r};
+                else if (t_hi | t_lo) uo = {1'b1, wrap16};
+                else                  uo = {1'b1, t19[15:0]};
             end else
                 uo = {1'b1, t19[15:0]};
         end else

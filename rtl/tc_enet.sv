@@ -185,11 +185,18 @@ reg   [3:0] est;
 reg  [11:0] tx_len;          // bytes read (at most the buffer's 2048 are kept)
 reg  [11:0] rx_len;          // bytes to store: frame + CRC, at least 64
 reg  [11:0] pos;             // bytes stored so far
-reg  [47:0] dst;             // destination address of the frame in the buffer
+// Streaming 5-FF destination MAC filter (AT&T 7213 rx_mode, Previous ethernet.c):
+//   rx_mode[7] = receiver enable
+//   rx_mode[0] = promiscuous
+//   rx_mode[1] = accept physical station MAC, broadcast, and multicast
+//   rx_mode[2] = accept IEEE 802.3 multicast (I/G bit 0 of byte 0 = 1)
+// Evaluating bytes 0..3 and 4..5 on the fly as TX/RX words stream into the
+// frame buffer replaces a 48-bit dst capture register and two 48-bit comparators.
 
-wire bcast  = (dst == 48'hFFFF_FFFF_FFFF);
-wire me     = (dst == {mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]});
-wire for_me = rx_mode[7] && (rx_mode[0] || bcast || (rx_mode[1] && me));
+reg         dst_bc0, dst_me0, bcast, mcast, me;
+
+wire for_me = rx_mode[7] && (rx_mode[0] || bcast || (rx_mode[2] && mcast) ||
+                             (rx_mode[1] && (me || mcast)));
 
 // the longword at pos: bytes at or past the frame's end read 0 (the CRC)
 wire [11:0] left  = rx_len - pos;
@@ -215,12 +222,20 @@ assign btx_q   = (b_lane2 == 2'd0) ? fq[31:24] : (b_lane2 == 2'd1) ? fq[23:16] :
 // after all (a transmit began in between) drops that frame, as a busy
 // receiver would.
 assign brx_ready = on_wire && !in_reset && est == E_IDLE;
-reg  [31:0] bw;              // the longword being assembled
+reg  [31:8] bw;              // the longword being assembled
 reg  [10:0] brx_n;           // its length
 wire [31:0] bw_next = (pos[1:0] == 2'd0) ? {brx_data, 24'd0} :
                       (pos[1:0] == 2'd1) ? {bw[31:24], brx_data, 16'd0} :
                       (pos[1:0] == 2'd2) ? {bw[31:16], brx_data, 8'd0} :
                                            {bw[31:8], brx_data};
+
+wire        d_step1 = (est == E_BRX) ? (pos == 12'd5) : (tx_len == 12'd4);
+wire [31:0] d_word  = (est == E_BRX) ? bw_next : et_rdata;
+wire [15:0] d_mac_h = d_step1 ? {mac[4], mac[5]} : {mac[0], mac[1]};
+wire        d_eq_h  = (d_word[31:16] == d_mac_h);
+wire        d_eq_l  = (d_word[15:0]  == {mac[2], mac[3]});
+wire        d_ff_h  = &d_word[31:16];
+wire        d_ff_l  = &d_word[15:0];
 
 integer i;
 always @(posedge clk) begin
@@ -236,12 +251,13 @@ always @(posedge clk) begin
 		for (i = 0; i < 6; i = i + 1) mac[i] <= 8'd0;
 		est <= E_IDLE;
 		et_req <= 1'b0; er_req <= 1'b0; er_wdata <= 32'd0; er_n <= 3'd0;
-		tx_len <= 12'd0; rx_len <= 12'd0; pos <= 12'd0; dst <= 48'd0;
+		tx_len <= 12'd0; rx_len <= 12'd0; pos <= 12'd0;
+		dst_bc0 <= 1'b0; dst_me0 <= 1'b0; bcast <= 1'b0; mcast <= 1'b0; me <= 1'b0;
 		f_waddr <= 9'd0; f_raddr <= 9'd0; f_wdata <= 32'd0;
 		rdata <= 32'd0;
 		btx_req <= 1'b0; btx_len <= 11'd0;
 		b_p1 <= 1'b0; b_p2 <= 1'b0; b_lane1 <= 2'd0; b_lane2 <= 2'd0;
-		bw <= 32'd0; brx_n <= 11'd0;
+		bw <= 24'd0; brx_n <= 11'd0;
 	end
 	else begin
 		b_p1    <= 1'b0;
@@ -254,14 +270,17 @@ always @(posedge clk) begin
 		E_IDLE: begin
 			if (brx_start && brx_ready) begin
 				// a frame from the network (enet_output -> enet_receive)
-				brx_n <= brx_len;
-				pos   <= 12'd0;
-				dst   <= 48'd0;
-				est   <= E_BRX;
+				brx_n   <= brx_len;
+				pos     <= 12'd0;
+				dst_bc0 <= 1'b0; dst_me0 <= 1'b0;
+				bcast   <= 1'b0; mcast   <= 1'b0; me <= 1'b0;
+				est     <= E_BRX;
 			end
 			else if (!in_reset && tx_mode[7] && !tx_status[6] && et_enable) begin
 				tx_len  <= 12'd0;
 				f_waddr <= 9'd0;
+				dst_bc0 <= 1'b0; dst_me0 <= 1'b0;
+				bcast   <= 1'b0; mcast   <= 1'b0; me <= 1'b0;
 				et_req  <= et_room;
 				est     <= E_TX;
 			end
@@ -275,8 +294,15 @@ always @(posedge clk) begin
 					f_waddr <= tx_len[10:2];
 					tx_len  <= tx_len + {9'd0, et_n};
 				end
-				if (tx_len == 12'd0) dst[47:16] <= et_rdata;
-				if (tx_len == 12'd4) dst[15:0]  <= et_rdata[31:16];
+				if (tx_len == 12'd0) begin
+					mcast   <= et_rdata[24];
+					dst_bc0 <= d_ff_h && d_ff_l;
+					dst_me0 <= d_eq_h && d_eq_l;
+				end
+				if (tx_len == 12'd4) begin
+					bcast <= dst_bc0 && d_ff_h;
+					me    <= dst_me0 && d_eq_h;
+				end
 				if (et_room && et_enable) et_req <= 1'b1;   // Next already advanced
 				else begin
 					et_done <= 1'b1;                        // dma_enet_interrupt(TX)
@@ -332,13 +358,21 @@ always @(posedge clk) begin
 		E_BRX: begin
 			// store the frame at offset 0 of the buffer, as a loopback one
 			if (brx_valid) begin
-				bw <= bw_next;
+				bw <= bw_next[31:8];
 				if (pos[1:0] == 2'd3 || pos + 12'd1 == {1'b0, brx_n}) begin
 					f_we    <= 1'b1;
 					f_waddr <= pos[10:2];
 					f_wdata <= bw_next;
 				end
-				if (pos < 12'd6) dst[47 - 8 * pos[2:0] -: 8] <= brx_data;
+				if (pos == 12'd0) mcast <= brx_data[0];
+				if (pos == 12'd3) begin
+					dst_bc0 <= d_ff_h && d_ff_l;
+					dst_me0 <= d_eq_h && d_eq_l;
+				end
+				if (pos == 12'd5) begin
+					bcast <= dst_bc0 && d_ff_h;
+					me    <= dst_me0 && d_eq_h;
+				end
 				pos <= pos + 12'd1;
 				if (pos + 12'd1 == {1'b0, brx_n}) est <= E_BRXEND;
 			end
